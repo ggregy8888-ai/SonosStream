@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Sonos Stream — Video Sync",
+  "version": "1.1",
+  "description": "Delays browser video playback to match Sonos Wi-Fi audio latency. Controlled automatically by the Sonos Stream desktop app.",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

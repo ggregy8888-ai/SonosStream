@@ -1,0 +1,888 @@
+"""Analog media emulation presets (Vinyl & Cassette) in pure numpy/scipy.
+
+All internal DSP (Butterworth/biquad SOS filters, 4x oversampled saturation,
+Catmull-Rom fractional delay wow/flutter, RMS matching) executes in ``float64``
+and returns ``float32``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+from scipy import signal
+
+from analog_artifacts import (
+    StreamingCassetteDropouts,
+    StreamingPinkNoise,
+    StreamingTapeHiss,
+    StreamingVinylCrackle,
+    apply_cassette_dropouts,
+    generate_pink_noise,
+    generate_tape_hiss,
+    generate_vinyl_crackle,
+)
+
+
+@dataclass(frozen=True)
+class AnalogPresetConfig:
+    name: str
+    label: str
+    description: str
+    media_type: Literal["none", "vinyl", "cassette"]
+    # Input HPF
+    hpf_hz: float = 20.0
+    hpf_order: int = 4
+    # Vinyl elliptical EQ (HPF on Side channel)
+    elliptical_hz: float = 0.0
+    # Cassette head bump peaking EQ
+    head_bump_hz: float = 0.0
+    head_bump_db: float = 0.0
+    head_bump_q: float = 1.4
+    # Output LPF + optional high-shelf rolloff
+    lpf_hz: float = 20000.0
+    lpf_order: int = 2
+    high_shelf_hz: float = 0.0
+    high_shelf_db: float = 0.0
+    # Saturation
+    sat_drive: float = 1.0
+    sat_bias: float = 0.0
+    inner_groove: bool = False
+    pre_emph_hz: float = 4000.0
+    pre_emph_db: float = 0.0
+    # Wow / Flutter / Azimuth
+    wow_pct: float = 0.0
+    flutter_pct: float = 0.0
+    azimuth_ms: float = 0.0
+    # Noise & artifacts
+    noise_dbfs: float = -120.0
+    dust_per_sec: float = 0.0
+    pops_per_sec: float = 0.0
+    crackle_dbfs: float = -120.0
+    scratch: bool = False
+    dropout_wear: float = 0.0
+
+
+PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
+    "none": AnalogPresetConfig(
+        name="none",
+        label="Off (Clean / Bypass)",
+        description="Unprocessed digital audio without analog emulation",
+        media_type="none",
+    ),
+    "vinyl_new": AnalogPresetConfig(
+        name="vinyl_new",
+        label="Vinyl: Mint 180g LP",
+        description="Gentle tube warmth, 22 Hz–17.5 kHz, subtle surface noise and crackle",
+        media_type="vinyl",
+        hpf_hz=22.0,
+        hpf_order=4,
+        elliptical_hz=120.0,
+        lpf_hz=17500.0,
+        lpf_order=2,
+        sat_drive=1.25,
+        sat_bias=0.03,
+        inner_groove=False,
+        wow_pct=0.08,
+        noise_dbfs=-68.0,
+        dust_per_sec=5.0,
+        pops_per_sec=0.1,
+        crackle_dbfs=-58.0,
+        scratch=False,
+    ),
+    "vinyl_classic": AnalogPresetConfig(
+        name="vinyl_classic",
+        label="Vinyl: Classic '80s Used LP",
+        description="Warm harmonic color, 14.5 kHz roll-off, audible crackle and gentle wow",
+        media_type="vinyl",
+        hpf_hz=28.0,
+        hpf_order=4,
+        elliptical_hz=140.0,
+        lpf_hz=14500.0,
+        lpf_order=2,
+        high_shelf_hz=9000.0,
+        high_shelf_db=-1.5,
+        sat_drive=1.75,
+        sat_bias=0.06,
+        inner_groove=False,
+        wow_pct=0.18,
+        noise_dbfs=-60.0,
+        dust_per_sec=18.0,
+        pops_per_sec=0.6,
+        crackle_dbfs=-48.0,
+        scratch=False,
+    ),
+    "vinyl_old": AnalogPresetConfig(
+        name="vinyl_old",
+        label="Vinyl: Worn & Warped Vintage LP",
+        description="HF inner-groove saturation >4 kHz, cyclic 33 1/3 RPM scratch, warped pitch sway",
+        media_type="vinyl",
+        hpf_hz=45.0,
+        hpf_order=4,
+        elliptical_hz=180.0,
+        lpf_hz=11000.0,
+        lpf_order=3,
+        high_shelf_hz=6000.0,
+        high_shelf_db=-2.5,
+        sat_drive=2.30,
+        sat_bias=0.10,
+        inner_groove=True,
+        wow_pct=0.38,
+        noise_dbfs=-52.0,
+        dust_per_sec=40.0,
+        pops_per_sec=1.8,
+        crackle_dbfs=-40.0,
+        scratch=True,
+    ),
+    "cassette_type2": AnalogPresetConfig(
+        name="cassette_type2",
+        label="Cassette: Chrome CrO2 (Hi-Fi Deck)",
+        description="Smooth tape HF compression, 30 Hz–15.5 kHz, low tape hiss",
+        media_type="cassette",
+        hpf_hz=30.0,
+        hpf_order=3,
+        head_bump_hz=55.0,
+        head_bump_db=2.0,
+        head_bump_q=1.5,
+        lpf_hz=15500.0,
+        lpf_order=2,
+        sat_drive=1.45,
+        pre_emph_hz=4500.0,
+        pre_emph_db=2.0,
+        wow_pct=0.10,
+        flutter_pct=0.03,
+        azimuth_ms=0.05,
+        noise_dbfs=-62.0,
+        dropout_wear=0.0,
+    ),
+    "cassette_type1": AnalogPresetConfig(
+        name="cassette_type1",
+        label="Cassette: Ferric Type I (Classic)",
+        description="Punchy transients, 65 Hz head bump, warm hiss and occasional soft dropouts",
+        media_type="cassette",
+        hpf_hz=40.0,
+        hpf_order=3,
+        head_bump_hz=65.0,
+        head_bump_db=3.5,
+        head_bump_q=1.4,
+        lpf_hz=13000.0,
+        lpf_order=3,
+        sat_drive=2.0,
+        pre_emph_hz=4000.0,
+        pre_emph_db=3.0,
+        wow_pct=0.24,
+        flutter_pct=0.08,
+        azimuth_ms=0.12,
+        noise_dbfs=-54.0,
+        dropout_wear=0.15,
+    ),
+    "cassette_lofi": AnalogPresetConfig(
+        name="cassette_lofi",
+        label="Cassette: Lo-Fi (Worn Walkman Tape)",
+        description="Heavy tape drive, narrow 75 Hz–8.5 kHz band, strong wow/flutter and frequent dropouts",
+        media_type="cassette",
+        hpf_hz=75.0,
+        hpf_order=3,
+        head_bump_hz=95.0,
+        head_bump_db=3.0,
+        head_bump_q=2.2,
+        lpf_hz=8500.0,
+        lpf_order=4,
+        sat_drive=2.7,
+        pre_emph_hz=3200.0,
+        pre_emph_db=4.0,
+        wow_pct=0.45,
+        flutter_pct=0.16,
+        azimuth_ms=0.22,
+        noise_dbfs=-46.0,
+        dropout_wear=0.65,
+    ),
+}
+
+PRESET_CHOICES: list[tuple[str, str]] = [
+    (cfg.name, cfg.label) for cfg in PRESET_CONFIGS.values()
+]
+
+_MAX_COMPENSATION_GAIN = 10.0 ** (6.0 / 20.0)  # +6.0 dB limit
+_OVERSAMPLE_PAD = 64  # exact boundary padding for scipy.signal.resample_poly 4x <-> 1x
+
+
+# ---------------------------------------------------------------- SOS filter design helpers
+
+def _clamp_freq(freq_hz: float, sample_rate: int) -> float:
+    return float(min(max(freq_hz, 1.0), 0.48 * float(sample_rate)))
+
+
+def _design_butter_sos(
+    order: int,
+    freq_hz: float | tuple[float, float],
+    btype: Literal["lowpass", "highpass", "bandpass"],
+    sample_rate: int,
+) -> np.ndarray:
+    if isinstance(freq_hz, tuple):
+        f_lo = _clamp_freq(freq_hz[0], sample_rate)
+        f_hi = max(f_lo + 1.0, _clamp_freq(freq_hz[1], sample_rate))
+        wn: float | list[float] = [f_lo, f_hi]
+    else:
+        wn = _clamp_freq(freq_hz, sample_rate)
+    return signal.butter(order, wn, btype=btype, fs=float(sample_rate), output="sos").astype(np.float64)
+
+
+def design_high_shelf_sos(
+    freq_hz: float,
+    gain_db: float,
+    sample_rate: int,
+    q: float = 0.7071067811865476,
+) -> np.ndarray:
+    """RBJ Audio EQ Cookbook high-shelf biquad in ``float64`` SOS shape ``(1, 6)``."""
+    fc = _clamp_freq(freq_hz, sample_rate)
+    a_lin = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * fc / float(sample_rate)
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / (2.0 * float(q))
+    two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
+
+    b0 = a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
+    b1 = -2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0)
+    b2 = a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha)
+    a0 = (a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha
+    a1 = 2.0 * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0)
+    a2 = (a_lin + 1.0) - (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha
+
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def design_peaking_sos(
+    freq_hz: float,
+    gain_db: float,
+    q: float,
+    sample_rate: int,
+) -> np.ndarray:
+    """RBJ Audio EQ Cookbook peaking EQ biquad in ``float64`` SOS shape ``(1, 6)``."""
+    fc = _clamp_freq(freq_hz, sample_rate)
+    a_lin = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * fc / float(sample_rate)
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / (2.0 * float(q))
+
+    b0 = 1.0 + alpha * a_lin
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a_lin
+    a0 = 1.0 + alpha / a_lin
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a_lin
+
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def _ensure_stereo(audio: np.ndarray) -> tuple[np.ndarray, bool]:
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.ndim == 1:
+        return np.repeat(arr[:, None], 2, axis=1), True
+    if arr.ndim == 2:
+        if arr.shape[1] == 1:
+            return np.repeat(arr, 2, axis=1), False
+        return arr[:, :2].copy(), False
+    raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
+
+
+# ---------------------------------------------------------------- Block A: Saturation
+
+def _waveshape_vinyl(x_up: np.ndarray, drive: float, bias: float) -> np.ndarray:
+    return np.tanh(drive * (x_up + bias)) - np.tanh(drive * bias)
+
+
+def _waveshape_cassette(x_up: np.ndarray, drive: float) -> np.ndarray:
+    denom = float(np.tanh(drive)) if abs(drive) > 1e-6 else 1.0
+    xc = np.clip(x_up, -1.0, 1.0)
+    return 0.80 * (np.tanh(drive * x_up) / denom) + 0.20 * (xc - 0.15 * (xc ** 3))
+
+
+def _oversample_4x_waveshape(x: np.ndarray, fn) -> np.ndarray:
+    if x.shape[0] == 0:
+        return x.copy()
+    x_up = signal.resample_poly(x, 4, 1, axis=0)
+    y_up = fn(x_up)
+    y_dn = signal.resample_poly(y_up, 1, 4, axis=0)
+    return y_dn[: x.shape[0]]
+
+
+def apply_saturation(
+    audio: np.ndarray,
+    sample_rate: int,
+    mode: Literal["vinyl", "cassette"] = "vinyl",
+    drive: float = 1.5,
+    bias: float = 0.05,
+    inner_groove: bool = False,
+    pre_emph_hz: float = 4000.0,
+    pre_emph_db: float = 3.0,
+) -> np.ndarray:
+    """4x oversampled analog saturation with 5 Hz DC-blocker and <= +6 dB RMS matching."""
+    x = np.asarray(audio, dtype=np.float64)
+    was_1d = x.ndim == 1
+    if was_1d:
+        x = x[:, None]
+    if x.shape[0] == 0:
+        return x[:, 0].copy() if was_1d else x.copy()
+
+    rms_pre = float(np.sqrt(np.mean(x * x)))
+
+    if mode == "vinyl":
+        dc_sos = _design_butter_sos(1, 5.0, "highpass", sample_rate)
+        y = _oversample_4x_waveshape(x, lambda u: _waveshape_vinyl(u, drive, bias))
+        y = signal.sosfilt(dc_sos, y, axis=0)
+
+        if inner_groove:
+            hf_sos = _design_butter_sos(2, 4000.0, "highpass", sample_rate)
+            hf = signal.sosfilt(hf_sos, x, axis=0)
+            hf_sat = _oversample_4x_waveshape(hf, lambda u: _waveshape_vinyl(u, 1.6, 0.08))
+            hf_sat = signal.sosfilt(dc_sos, hf_sat, axis=0)
+            y = y + 0.35 * hf_sat
+    elif mode == "cassette":
+        pre_sos = design_high_shelf_sos(pre_emph_hz, pre_emph_db, sample_rate) if pre_emph_db != 0.0 else None
+        de_sos = design_high_shelf_sos(pre_emph_hz, -pre_emph_db, sample_rate) if pre_emph_db != 0.0 else None
+        x_in = signal.sosfilt(pre_sos, x, axis=0) if pre_sos is not None else x
+        y = _oversample_4x_waveshape(x_in, lambda u: _waveshape_cassette(u, drive))
+        if de_sos is not None:
+            y = signal.sosfilt(de_sos, y, axis=0)
+    else:
+        raise ValueError(f"Unknown saturation mode: {mode}")
+
+    rms_post = float(np.sqrt(np.mean(y * y)))
+    if rms_pre > 1e-7 and rms_post > 1e-9:
+        gain = min(rms_pre / rms_post, _MAX_COMPENSATION_GAIN)
+    else:
+        gain = 1.0
+    out = y * gain
+    return out[:, 0] if was_1d else out
+
+
+class _StreamingOversampler:
+    """Block-exact 4x resample_poly waveshaper using a 64-sample overlap history."""
+
+    def __init__(self, channels: int = 2):
+        self.pad = _OVERSAMPLE_PAD
+        self.half = self.pad // 2
+        self.hist = np.zeros((self.pad, channels), dtype=np.float64)
+
+    def process(self, block: np.ndarray, fn) -> np.ndarray:
+        n = block.shape[0]
+        if n == 0:
+            return block.copy()
+        seg = np.vstack([self.hist, block])
+        up = signal.resample_poly(seg, 4, 1, axis=0)
+        sh = fn(up)
+        dn = signal.resample_poly(sh, 1, 4, axis=0)
+        out = dn[self.half : self.half + n]
+        self.hist = seg[n : n + self.pad].copy()
+        return out
+
+
+class StreamingSaturator:
+    """Stateful streaming analog saturator matching ``apply_saturation`` behaviour."""
+
+    def __init__(self, sample_rate: int, cfg: AnalogPresetConfig, channels: int = 2):
+        self.sample_rate = int(sample_rate)
+        self.cfg = cfg
+        self.channels = channels
+        self.os_main = _StreamingOversampler(channels)
+        self.os_hf = _StreamingOversampler(channels) if cfg.inner_groove else None
+
+        self.dc_sos = _design_butter_sos(1, 5.0, "highpass", self.sample_rate)
+        self.dc_zi = np.zeros((self.dc_sos.shape[0], 2, channels), dtype=np.float64)
+
+        self.hf_sos = _design_butter_sos(2, 4000.0, "highpass", self.sample_rate) if cfg.inner_groove else None
+        self.hf_zi = np.zeros((self.hf_sos.shape[0], 2, channels), dtype=np.float64) if self.hf_sos is not None else None
+        self.hf_dc_zi = np.zeros((self.dc_sos.shape[0], 2, channels), dtype=np.float64) if cfg.inner_groove else None
+
+        self.pre_sos = (
+            design_high_shelf_sos(cfg.pre_emph_hz, cfg.pre_emph_db, self.sample_rate)
+            if (cfg.media_type == "cassette" and cfg.pre_emph_db != 0.0)
+            else None
+        )
+        self.pre_zi = np.zeros((self.pre_sos.shape[0], 2, channels), dtype=np.float64) if self.pre_sos is not None else None
+        self.de_sos = (
+            design_high_shelf_sos(cfg.pre_emph_hz, -cfg.pre_emph_db, self.sample_rate)
+            if (cfg.media_type == "cassette" and cfg.pre_emph_db != 0.0)
+            else None
+        )
+        self.de_zi = np.zeros((self.de_sos.shape[0], 2, channels), dtype=np.float64) if self.de_sos is not None else None
+
+        # Analytical small-signal inverse gain as idle baseline (capped at +6 dB)
+        if cfg.media_type == "vinyl":
+            sech2 = 1.0 / (np.cosh(cfg.sat_drive * cfg.sat_bias) ** 2)
+            small_sig = max(cfg.sat_drive * sech2, 1e-6)
+        else:
+            denom = float(np.tanh(cfg.sat_drive)) if abs(cfg.sat_drive) > 1e-6 else 1.0
+            small_sig = max(0.80 * (cfg.sat_drive / denom) + 0.20, 1e-6)
+        self.nominal_gain = float(min(1.0 / small_sig, _MAX_COMPENSATION_GAIN))
+        self.gain = self.nominal_gain
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        n = block.shape[0]
+        if n == 0:
+            return block.copy()
+        rms_pre = float(np.sqrt(np.mean(block * block)))
+
+        if self.cfg.media_type == "vinyl":
+            y = self.os_main.process(block, lambda u: _waveshape_vinyl(u, self.cfg.sat_drive, self.cfg.sat_bias))
+            y, self.dc_zi = signal.sosfilt(self.dc_sos, y, axis=0, zi=self.dc_zi)
+            if self.cfg.inner_groove and self.hf_sos is not None and self.os_hf is not None:
+                hf, self.hf_zi = signal.sosfilt(self.hf_sos, block, axis=0, zi=self.hf_zi)
+                hf_sat = self.os_hf.process(hf, lambda u: _waveshape_vinyl(u, 1.6, 0.08))
+                hf_sat, self.hf_dc_zi = signal.sosfilt(self.dc_sos, hf_sat, axis=0, zi=self.hf_dc_zi)
+                y = y + 0.35 * hf_sat
+        else:
+            x_in = block
+            if self.pre_sos is not None and self.pre_zi is not None:
+                x_in, self.pre_zi = signal.sosfilt(self.pre_sos, x_in, axis=0, zi=self.pre_zi)
+            y = self.os_main.process(x_in, lambda u: _waveshape_cassette(u, self.cfg.sat_drive))
+            if self.de_sos is not None and self.de_zi is not None:
+                y, self.de_zi = signal.sosfilt(self.de_sos, y, axis=0, zi=self.de_zi)
+
+        rms_post = float(np.sqrt(np.mean(y * y)))
+        if rms_pre > 3e-3 and rms_post > 1e-9:
+            target = min(rms_pre / rms_post, _MAX_COMPENSATION_GAIN)
+        else:
+            target = self.nominal_gain
+        alpha = 1.0 - float(np.exp(-float(n) / (0.050 * float(self.sample_rate))))
+        self.gain += alpha * (target - self.gain)
+        return y * self.gain
+
+
+# ---------------------------------------------------------------- Block B: Wow / Flutter / Azimuth
+
+def _sos_unit_rms_gain(sos: np.ndarray, num_samples: int = 32768) -> float:
+    imp = np.zeros(num_samples, dtype=np.float64)
+    imp[0] = 1.0
+    h = signal.sosfilt(sos, imp)
+    rms = float(np.sqrt(np.sum(h * h)))
+    return rms if rms > 1e-12 else 1.0
+
+
+def _catmull_rom_sample(buf: np.ndarray, read_pos: np.ndarray) -> np.ndarray:
+    """Vectorized 4-point Catmull-Rom cubic fractional delay interpolation in ``float64``."""
+    max_idx = buf.shape[0] - 3
+    pos = np.clip(read_pos, 1.0, float(max_idx))
+    idx = np.floor(pos).astype(np.int64)
+    mu = pos - idx
+    mu2 = mu * mu
+    mu3 = mu2 * mu
+
+    c0 = -0.5 * mu + mu2 - 0.5 * mu3
+    c1 = 1.0 - 2.5 * mu2 + 1.5 * mu3
+    c2 = 0.5 * mu + 2.0 * mu2 - 1.5 * mu3
+    c3 = -0.5 * mu2 + 0.5 * mu3
+
+    ch = np.arange(buf.shape[1])[None, :]
+    p0 = buf[idx - 1, ch]
+    p1 = buf[idx, ch]
+    p2 = buf[idx + 1, ch]
+    p3 = buf[idx + 2, ch]
+    return c0 * p0 + c1 * p1 + c2 * p2 + c3 * p3
+
+
+class StreamingWowFlutter:
+    """Stateful fractional delay line with periodic LFO, random drift, flutter, and azimuth drift."""
+
+    def __init__(
+        self,
+        sample_rate: int,
+        media_type: Literal["vinyl", "cassette"],
+        wow_pct: float,
+        flutter_pct: float,
+        azimuth_ms: float,
+        rng: np.random.Generator,
+    ):
+        self.sample_rate = int(sample_rate)
+        self.media_type = media_type
+        self.wow_pct = float(wow_pct)
+        self.flutter_pct = float(flutter_pct)
+        self.azimuth_ms = float(azimuth_ms)
+        self.rng = rng
+
+        self.f_wow = 0.555 if media_type == "vinyl" else 1.25
+        self.f_flutter = 7.2
+        self.f_azimuth = 0.25
+
+        self.wow_phase = float(self.rng.uniform(0.0, 2.0 * np.pi))
+        self.flutter_phase = float(self.rng.uniform(0.0, 2.0 * np.pi))
+        self.azimuth_phase = float(self.rng.uniform(0.0, 2.0 * np.pi))
+        self.sample_pos = 0
+
+        self.drift_sos = _design_butter_sos(2, 0.5, "lowpass", self.sample_rate)
+        self.drift_norm = _sos_unit_rms_gain(self.drift_sos, max(32768, self.sample_rate * 4))
+        self.drift_zi = np.zeros((self.drift_sos.shape[0], 2), dtype=np.float64)
+
+        self.fl_sos = _design_butter_sos(2, (6.0, 8.5), "bandpass", self.sample_rate)
+        self.fl_norm = _sos_unit_rms_gain(self.fl_sos, max(16384, self.sample_rate * 2))
+        self.fl_zi = np.zeros((self.fl_sos.shape[0], 2), dtype=np.float64)
+
+        self.base_delay_samples = 0.004 * float(self.sample_rate)
+        self.hist_len = int(np.ceil(0.012 * float(self.sample_rate))) + 4
+        self.hist = np.zeros((self.hist_len, 2), dtype=np.float64)
+
+    def _compute_delay_samples(self, n: int) -> np.ndarray:
+        t = (self.sample_pos + np.arange(n, dtype=np.float64)) / float(self.sample_rate)
+        self.sample_pos += n
+
+        delay_sec = np.full((n, 2), 0.004, dtype=np.float64)
+
+        if self.wow_pct > 0.0:
+            amp_wow = (self.wow_pct / 100.0) / (2.0 * np.pi * self.f_wow)
+            lfo_wow = np.sin(2.0 * np.pi * self.f_wow * t + self.wow_phase)
+            white_d = self.rng.standard_normal(n, dtype=np.float64)
+            drift, self.drift_zi = signal.sosfilt(self.drift_sos, white_d, zi=self.drift_zi)
+            drift_normed = np.clip(drift / self.drift_norm, -2.5, 2.5)
+            wow_mod = amp_wow * (0.70 * lfo_wow + 0.30 * drift_normed)
+            delay_sec += wow_mod[:, None]
+
+        if self.media_type == "cassette" and self.flutter_pct > 0.0:
+            amp_fl = (self.flutter_pct / 100.0) / (2.0 * np.pi * self.f_flutter)
+            lfo_fl = np.sin(2.0 * np.pi * self.f_flutter * t + self.flutter_phase)
+            white_f = self.rng.standard_normal(n, dtype=np.float64)
+            fl_noise, self.fl_zi = signal.sosfilt(self.fl_sos, white_f, zi=self.fl_zi)
+            fl_normed = np.clip(fl_noise / self.fl_norm, -2.5, 2.5)
+            fl_mod = amp_fl * (0.65 * lfo_fl + 0.35 * fl_normed)
+            delay_sec += fl_mod[:, None]
+
+        if self.media_type == "cassette" and self.azimuth_ms > 0.0:
+            az_half_sec = 0.5 * (self.azimuth_ms * 1e-3) * np.sin(
+                2.0 * np.pi * self.f_azimuth * t + self.azimuth_phase
+            )
+            delay_sec[:, 0] += az_half_sec
+            delay_sec[:, 1] -= az_half_sec
+
+        delay_samples = np.clip(delay_sec * float(self.sample_rate), 1.5, float(self.hist_len - 3))
+        return delay_samples
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        n = block.shape[0]
+        if n == 0:
+            return block.copy()
+        buf = np.vstack([self.hist, block])
+        delay_samples = self._compute_delay_samples(n)
+        write_pos = self.hist_len + np.arange(n, dtype=np.float64)[:, None]
+        read_pos = write_pos - delay_samples
+        out = _catmull_rom_sample(buf, read_pos)
+        self.hist = buf[n : n + self.hist_len].copy()
+        return out
+
+
+def apply_wow_flutter(
+    audio: np.ndarray,
+    sample_rate: int,
+    media_type: Literal["vinyl", "cassette"] = "vinyl",
+    wow_pct: float = 0.18,
+    flutter_pct: float = 0.0,
+    azimuth_ms: float = 0.0,
+    seed: int | np.random.Generator = 42,
+) -> np.ndarray:
+    """Apply fractional-delay pitch modulation (wow, random drift, flutter, azimuth drift)."""
+    x, was_1d = _ensure_stereo(audio)
+    if x.shape[0] == 0:
+        return x[:, 0].copy() if was_1d else x.copy()
+    gen = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
+    proc = StreamingWowFlutter(sample_rate, media_type, wow_pct, flutter_pct, azimuth_ms, gen)
+    out = proc.process(x)
+    return out[:, 0] if was_1d else out
+
+
+# ---------------------------------------------------------------- Stateful Stream Processor
+
+class _PresetChain:
+    """Stateful DSP chain for a single active preset."""
+
+    def __init__(self, sample_rate: int, cfg: AnalogPresetConfig, seed: int):
+        self.sample_rate = int(sample_rate)
+        self.cfg = cfg
+        self.rng = np.random.default_rng(int(seed))
+
+        if cfg.media_type == "none":
+            return
+
+        self.hpf_sos = _design_butter_sos(cfg.hpf_order, cfg.hpf_hz, "highpass", self.sample_rate)
+        self.hpf_zi = np.zeros((self.hpf_sos.shape[0], 2, 2), dtype=np.float64)
+
+        self.lpf_sos = _design_butter_sos(cfg.lpf_order, cfg.lpf_hz, "lowpass", self.sample_rate)
+        self.lpf_zi = np.zeros((self.lpf_sos.shape[0], 2, 2), dtype=np.float64)
+
+        self.shelf_sos = (
+            design_high_shelf_sos(cfg.high_shelf_hz, cfg.high_shelf_db, self.sample_rate)
+            if cfg.high_shelf_hz > 0.0 and cfg.high_shelf_db != 0.0
+            else None
+        )
+        self.shelf_zi = np.zeros((self.shelf_sos.shape[0], 2, 2), dtype=np.float64) if self.shelf_sos is not None else None
+
+        self.saturator = StreamingSaturator(self.sample_rate, cfg, channels=2)
+        self.wow_flutter = StreamingWowFlutter(
+            self.sample_rate,
+            cfg.media_type,
+            cfg.wow_pct,
+            cfg.flutter_pct,
+            cfg.azimuth_ms,
+            self.rng,
+        )
+
+        if cfg.media_type == "vinyl":
+            self.ellip_sos = _design_butter_sos(2, cfg.elliptical_hz, "highpass", self.sample_rate)
+            self.ellip_zi = np.zeros((self.ellip_sos.shape[0], 2, 1), dtype=np.float64)
+            self.crackle = StreamingVinylCrackle(
+                self.sample_rate,
+                cfg.dust_per_sec,
+                cfg.pops_per_sec,
+                cfg.crackle_dbfs,
+                cfg.scratch,
+                self.rng,
+            )
+            self.noise_gen = StreamingPinkNoise(self.sample_rate, cfg.noise_dbfs, self.rng, channels=2)
+        else:
+            self.bump_sos = (
+                design_peaking_sos(cfg.head_bump_hz, cfg.head_bump_db, cfg.head_bump_q, self.sample_rate)
+                if cfg.head_bump_hz > 0.0 and cfg.head_bump_db != 0.0
+                else None
+            )
+            self.bump_zi = np.zeros((self.bump_sos.shape[0], 2, 2), dtype=np.float64) if self.bump_sos is not None else None
+            self.dropouts = StreamingCassetteDropouts(self.sample_rate, cfg.dropout_wear, self.rng, channels=2)
+            self.noise_gen = StreamingTapeHiss(self.sample_rate, cfg.noise_dbfs, self.rng, channels=2)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if self.cfg.media_type == "none":
+            return x.astype(np.float32, copy=True)
+
+        y = np.asarray(x, dtype=np.float64)
+        n = y.shape[0]
+        if n == 0:
+            return y.astype(np.float32)
+
+        y, self.hpf_zi = signal.sosfilt(self.hpf_sos, y, axis=0, zi=self.hpf_zi)
+
+        if self.cfg.media_type == "vinyl":
+            mid = 0.5 * (y[:, 0] + y[:, 1])
+            side = 0.5 * (y[:, 0] - y[:, 1])[:, None]
+            side, self.ellip_zi = signal.sosfilt(self.ellip_sos, side, axis=0, zi=self.ellip_zi)
+            s_flat = side[:, 0]
+            y = np.column_stack((mid + s_flat, mid - s_flat))
+            y = y + self.crackle.next_block(n)
+            y = self.saturator.process(y)
+            y = y + self.noise_gen.next_block(n)
+            y, self.lpf_zi = signal.sosfilt(self.lpf_sos, y, axis=0, zi=self.lpf_zi)
+            if self.shelf_sos is not None and self.shelf_zi is not None:
+                y, self.shelf_zi = signal.sosfilt(self.shelf_sos, y, axis=0, zi=self.shelf_zi)
+            y = self.wow_flutter.process(y)
+        else:
+            if self.bump_sos is not None and self.bump_zi is not None:
+                y, self.bump_zi = signal.sosfilt(self.bump_sos, y, axis=0, zi=self.bump_zi)
+            y = self.saturator.process(y)
+            y = self.dropouts.process(y)
+            y, self.lpf_zi = signal.sosfilt(self.lpf_sos, y, axis=0, zi=self.lpf_zi)
+            y = self.wow_flutter.process(y)
+            y = y + self.noise_gen.next_block(n)
+
+        return y.astype(np.float32)
+
+
+class AnalogPresetStreamProcessor:
+    """Real-time block processor with click-free crossfade on live preset switches."""
+
+    def __init__(self, sample_rate: int, preset: str = "none", seed: int = 42):
+        if preset not in PRESET_CONFIGS:
+            raise ValueError(f"Unknown preset '{preset}'. Available: {list(PRESET_CONFIGS)}")
+        self.sample_rate = int(sample_rate)
+        self.seed = int(seed)
+        self.preset = preset
+        self._chain = _PresetChain(self.sample_rate, PRESET_CONFIGS[preset], self.seed)
+        self._prev_chain: _PresetChain | None = None
+        self._fade_pos = 0
+        self._fade_len = max(1, int(round(0.010 * self.sample_rate)))  # 10 ms crossfade
+
+    def set_preset(self, preset: str) -> None:
+        if preset not in PRESET_CONFIGS:
+            raise ValueError(f"Unknown preset '{preset}'. Available: {list(PRESET_CONFIGS)}")
+        if preset == self.preset:
+            return
+        self._prev_chain = self._chain
+        self._chain = _PresetChain(self.sample_rate, PRESET_CONFIGS[preset], self.seed)
+        self._fade_pos = 0
+        self.preset = preset
+
+    def process(self, audio: np.ndarray, preset: str | None = None) -> np.ndarray:
+        if preset is not None and preset != self.preset:
+            self.set_preset(preset)
+
+        x = np.asarray(audio, dtype=np.float32)
+        if x.shape[0] == 0:
+            return x.copy()
+
+        if self.preset == "none" and self._prev_chain is None:
+            return x.copy()
+
+        y_new = self._chain.process(x)
+        if self._prev_chain is not None:
+            y_old = self._prev_chain.process(x)
+            n = x.shape[0]
+            rem = self._fade_len - self._fade_pos
+            take = min(n, rem)
+            t = (self._fade_pos + np.arange(take, dtype=np.float32)) / float(self._fade_len)
+            w = t[:, None]
+            out = y_new.copy()
+            out[:take] = (1.0 - w) * y_old[:take] + w * y_new[:take]
+            self._fade_pos += take
+            if self._fade_pos >= self._fade_len:
+                self._prev_chain = None
+            return out
+        return y_new
+
+
+# ---------------------------------------------------------------- Public Batch Entry Point
+
+def apply_analog_preset(
+    audio: np.ndarray,
+    sample_rate: int,
+    preset: str = "none",
+    seed: int = 42,
+) -> np.ndarray:
+    """Apply deterministic procedural vinyl or cassette emulation to ``audio`` and return ``float32``."""
+    if preset not in PRESET_CONFIGS:
+        raise ValueError(f"Unknown preset '{preset}'. Available: {list(PRESET_CONFIGS)}")
+
+    arr = np.asarray(audio)
+    if arr.shape[0] == 0:
+        return arr.astype(np.float32, copy=True)
+
+    if preset == "none":
+        return arr.astype(np.float32, copy=True)
+
+    x_st, was_1d = _ensure_stereo(arr)
+    cfg = PRESET_CONFIGS[preset]
+    rng = np.random.default_rng(int(seed))
+    n = x_st.shape[0]
+
+    hpf_sos = _design_butter_sos(cfg.hpf_order, cfg.hpf_hz, "highpass", sample_rate)
+    y = signal.sosfilt(hpf_sos, x_st, axis=0)
+
+    if cfg.media_type == "vinyl":
+        # Elliptical EQ: mono low end in Side channel (12 dB/oct)
+        ellip_sos = _design_butter_sos(2, cfg.elliptical_hz, "highpass", sample_rate)
+        mid = 0.5 * (y[:, 0] + y[:, 1])
+        side = signal.sosfilt(ellip_sos, 0.5 * (y[:, 0] - y[:, 1]))
+        y = np.column_stack((mid + side, mid - side))
+
+        # Mix crackle before saturation & LPF so transients glue naturally into the mix
+        crackle = generate_vinyl_crackle(
+            n,
+            sample_rate,
+            dust_per_sec=cfg.dust_per_sec,
+            pops_per_sec=cfg.pops_per_sec,
+            level_dbfs=cfg.crackle_dbfs,
+            scratch=cfg.scratch,
+            seed=rng,
+        )
+        y = y + crackle
+
+        # Asymmetric tube/vinyl saturation (4x oversampled, 5 Hz DC-blocker, RMS matching)
+        y = apply_saturation(
+            y,
+            sample_rate,
+            mode="vinyl",
+            drive=cfg.sat_drive,
+            bias=cfg.sat_bias,
+            inner_groove=cfg.inner_groove,
+        )
+
+        # Surface pink noise
+        y = y + generate_pink_noise(n, sample_rate, cfg.noise_dbfs, rng=rng, channels=2)
+
+        # LPF + optional high-shelf
+        lpf_sos = _design_butter_sos(cfg.lpf_order, cfg.lpf_hz, "lowpass", sample_rate)
+        y = signal.sosfilt(lpf_sos, y, axis=0)
+        if cfg.high_shelf_hz > 0.0 and cfg.high_shelf_db != 0.0:
+            shelf_sos = design_high_shelf_sos(cfg.high_shelf_hz, cfg.high_shelf_db, sample_rate)
+            y = signal.sosfilt(shelf_sos, y, axis=0)
+
+        # Organic wow + random drift
+        y = apply_wow_flutter(
+            y,
+            sample_rate,
+            media_type="vinyl",
+            wow_pct=cfg.wow_pct,
+            flutter_pct=0.0,
+            azimuth_ms=0.0,
+            seed=rng,
+        )
+    elif cfg.media_type == "cassette":
+        # Head bump peaking EQ
+        if cfg.head_bump_hz > 0.0 and cfg.head_bump_db != 0.0:
+            bump_sos = design_peaking_sos(cfg.head_bump_hz, cfg.head_bump_db, cfg.head_bump_q, sample_rate)
+            y = signal.sosfilt(bump_sos, y, axis=0)
+
+        # Tape saturation with HF pre-emphasis / de-emphasis and 4x oversampling
+        y = apply_saturation(
+            y,
+            sample_rate,
+            mode="cassette",
+            drive=cfg.sat_drive,
+            pre_emph_hz=cfg.pre_emph_hz,
+            pre_emph_db=cfg.pre_emph_db,
+        )
+
+        # Wallace spacing loss dropouts
+        y = apply_cassette_dropouts(y, sample_rate, wear=cfg.dropout_wear, seed=rng)
+
+        # High-frequency tape rolloff
+        lpf_sos = _design_butter_sos(cfg.lpf_order, cfg.lpf_hz, "lowpass", sample_rate)
+        y = signal.sosfilt(lpf_sos, y, axis=0)
+
+        # Wow, flutter, and azimuth L/R drift
+        y = apply_wow_flutter(
+            y,
+            sample_rate,
+            media_type="cassette",
+            wow_pct=cfg.wow_pct,
+            flutter_pct=cfg.flutter_pct,
+            azimuth_ms=cfg.azimuth_ms,
+            seed=rng,
+        )
+
+        # Tape hiss (1-12 kHz bandpassed pink noise)
+        y = y + generate_tape_hiss(n, sample_rate, cfg.noise_dbfs, rng=rng, channels=2)
+
+    out = y.astype(np.float32)
+    return out[:, 0] if was_1d else out
+
+
+# ---------------------------------------------------------------- Standalone WAV CLI
+
+def _wav_to_float32(data: np.ndarray) -> tuple[np.ndarray, np.dtype]:
+    orig_dtype = data.dtype
+    if np.issubdtype(orig_dtype, np.integer):
+        info = np.iinfo(orig_dtype)
+        scale = float(max(abs(info.min), info.max))
+        return (data.astype(np.float32) / scale), orig_dtype
+    return data.astype(np.float32), orig_dtype
+
+
+def main(argv: list[str] | None = None) -> int:
+    from scipy.io import wavfile
+
+    parser = argparse.ArgumentParser(description="Apply procedural Vinyl or Cassette preset to a WAV file.")
+    parser.add_argument("input", help="Input WAV file path")
+    parser.add_argument("output", help="Output WAV file path")
+    parser.add_argument("--preset", default="none", choices=list(PRESET_CONFIGS.keys()),
+                        help="Analog emulation preset (default: none)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
+    args = parser.parse_args(argv)
+
+    sr, raw = wavfile.read(args.input)
+    audio_f32, _ = _wav_to_float32(raw)
+    processed = apply_analog_preset(audio_f32, sr, preset=args.preset, seed=args.seed)
+    wavfile.write(args.output, sr, np.clip(processed, -1.0, 1.0))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

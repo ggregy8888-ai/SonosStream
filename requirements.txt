@@ -1,0 +1,6 @@
+soco>=0.30
+soundcard>=0.4.6
+numpy
+scipy>=1.10
+lameenc>=1.7
+soundfile>=0.12

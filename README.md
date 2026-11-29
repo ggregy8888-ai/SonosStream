@@ -1,0 +1,107 @@
+# Sonos Stream
+
+**Stream any Windows audio to Sonos speakers over Wi-Fi — with low-latency lossless WAV/FLAC streaming, automatic Chrome lip-sync delay, and sample-free procedural Vinyl & Cassette analog emulation.**
+
+---
+
+## Why This Exists
+
+Windows has no native "play system audio to Sonos" output. Existing workarounds usually suffer from one or more problems:
+
+1. **Multi-second lag & drifting buffers:** Sonos buffers HTTP MP3 streams heavily (~4+ seconds), and over 20–30 minutes PC/Sonos sample-clock drift slowly inflates latency even further.
+2. **Video out of sync:** Watching YouTube, Twitch, or browser streams with 0.75–2 s audio delay ruins lip-sync.
+3. **No real-time tone/character shaping:** Sometimes you want pure lossless audio; other times you want authentic vinyl or cassette warmth without loading external sample packs or heavyweight DAW plugins.
+
+**Sonos Stream** solves all three in a lightweight, self-contained Windows Python app + Chrome extension.
+
+---
+
+## What's Inside
+
+| File / Folder | Purpose |
+| :--- | :--- |
+| `sonos_stream.pyw` | Main Tkinter desktop app, WASAPI loopback capture, drift-controlled HTTP streamer (`WAV` / `FLAC` / `MP3`), SoCo Sonos discovery & playback control, and CLI flags (`--format`, `--preset`, `--seed`). |
+| `analog_presets.py` | Procedural `float64` DSP engine (`float32` output): 4× oversampled saturation, SOS Butterworth/biquad EQ, Catmull-Rom cubic wow/flutter/azimuth drift, RMS matching, `apply_analog_preset()`, `AnalogPresetStreamProcessor`, and offline WAV CLI. |
+| `analog_artifacts.py` | Sample-free, seed-deterministic procedural noise & defect generators: Paul Kellet pink noise, 1–12 kHz tape hiss, Poisson/Pareto vinyl dust & pops with cantilever resonance, 33⅓ RPM cyclic scratch, 15% crosstalk, and Wallace-law cassette dropouts. |
+| `chrome-extension/` | Manifest V3 extension (`manifest.json`, `background.js`, `content.js`) that polls `http://127.0.0.1:8765..8768/api/state` and delays `<video>` frames on a canvas overlay for accurate lip-sync. |
+| `install.bat` | One-click Windows installer (installs Python 3.12 via `winget` if missing, installs `requirements.txt`, creates a Desktop shortcut). |
+| `measure_latency.py` / `measure_latency.bat` | Acoustic end-to-end latency profiler (plays log-chirp probes, records speaker output via mic, computes median latency via cross-correlation). |
+| `check_rates.py` | Read-only WASAPI loopback diagnostic showing each output device's native mix sample rate (`44100` / `48000 Hz`). |
+| `tests/test_analog_presets.py` | Comprehensive `pytest` suite (DSP accuracy, anti-aliasing, spectral curves, streaming continuity, drift limiter, resync, and CLI). |
+
+---
+
+## How It Works Under the Hood
+
+### 1. Native-Rate WASAPI Capture & Low-Latency HTTP Streaming
+- Captures Windows loopback audio at the device's native mix rate (`44.1` or `48 kHz`) via `soundcard` + `GetMixFormat`, avoiding Windows resampler artifacts.
+- Streams **uncompressed 16-bit WAV** by default (typically **~0.75–1.5 s** total delay on solid Wi-Fi), with live switching to **24-bit FLAC** (with subtle `±8 LSB` TPDF dither so Sonos never stalls on digital silence) or **320 kbps MP3**.
+- Enforces `TCP_NODELAY`, an `8 KB` socket send buffer (`SO_SNDBUF`), a `25 ms` silence timeout, a **clock-lead drift limiter** (drops surplus frames cleanly with a 64-frame crossfade if capture bursts run ahead of real time), and **silent auto-resync during >1.5 s pauses** to eliminate long-term clock drift.
+
+### 2. Browser Video Lip-Sync (Chrome Extension)
+- `content.js` hooks `video.requestVideoFrameCallback()` and captures frames at native 30/60 fps via `createImageBitmap` into a timestamped memory-budgeted ring buffer.
+- Frames are rendered onto an aligned `<canvas>` overlay delayed by `video_delay_ms` (saved separately per format: WAV, FLAC, MP3).
+- Audio remains untouched in Windows; as soon as you click **Stop**, the overlay detaches and normal playback resumes. *(Note: DRM-protected streams block canvas capture at the browser level.)*
+
+### 3. Procedural Vinyl & Cassette Emulation (`float64` DSP, Zero WAV Samples)
+Every artifact is synthesized mathematically and deterministically from `--seed`:
+- **4× Oversampled Saturation (`resample_poly`):** Asymmetric tube/vinyl waveshaping (`tanh(drive * (x + bias)) - tanh(drive * bias)` + 1st-order `5 Hz` DC-blocker, plus `>4 kHz` inner-groove saturation on `vinyl_old`), and symmetric tape saturation with HF pre-emphasis (`+2..+4 dB`), 3rd-harmonic transient punch, and inverse HF de-emphasis.
+- **RMS Auto-Compensation:** Matches post-saturation RMS to pre-saturation RMS (capped at `+6 dB`) before the `-1 dBFS` soft-knee peak limiter so presets never slam the output stage.
+- **SOS IIR Filtering:** All sub-HPFs, elliptical Side-channel bass monoing (`120–180 Hz`), tape head-bump peaking EQ (`55–95 Hz`), and high-cut LPFs use `scipy.signal.butter(..., output="sos")` / RBJ biquads and `sosfilt`.
+- **Organic Wow, Flutter & Azimuth Drift:** Fractional delay line using 4-point Catmull-Rom cubic interpolation modulated by periodic LFOs (`0.555 Hz` for 33⅓ RPM vinyl; `1.25 Hz` + `6.0–8.5 Hz` flutter for cassette) plus LPF random motor drift and `0.25 Hz` L/R azimuth skew (`0.05–0.22 ms`).
+- **Procedural Artifacts:**
+  - *Vinyl crackle:* Poisson dust & pop impulse trains with Pareto-distributed amplitudes convolved (`fftconvolve`) against damped cantilever resonance kernels (`4.6 kHz` / `1.8 ms` and `1.45 kHz` / `4.5 ms`), `15%` L/R crosstalk, Campbell-theorem analytical RMS scaling, and an optional `1.800 s` (`±12` samples jitter) panned scratch.
+  - *Cassette dropouts:* Wallace spacing-loss Poisson events with asymmetric raised-cosine envelopes (`12 ms` attack / `55 ms` release), up to `-6 dB` broadband dip, `1.5 kHz` LPF HF loss, and `±8 ms` L/R stereo skew.
+
+| Preset | Media | HPF | LPF / Shelf | Sat Drive | Wow / Flutter / Azimuth | Noise / Artifacts |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `none` | Bypass | — | — | — | — | — |
+| `vinyl_new` | Mint 180g LP | `22 Hz` | `17.5 kHz` | `1.25` / bias `0.03` | `0.08%` | Pink `-68 dBFS`, Crackle `-58 dBFS` |
+| `vinyl_classic` | '80s Used LP | `28 Hz` | `14.5 kHz`, `-1.5 dB @ 9 kHz` | `1.75` / bias `0.06` | `0.18%` | Pink `-60 dBFS`, Crackle `-48 dBFS` |
+| `vinyl_old` | Worn Vintage LP | `45 Hz` | `11.0 kHz`, `-2.5 dB @ 6 kHz` | `2.30` / bias `0.10` + `>4 kHz` | `0.38%` | Pink `-52 dBFS`, Crackle `-40 dBFS` + cyclic scratch |
+| `cassette_type2` | Chrome CrO₂ | `30 Hz` | `15.5 kHz` (+2 dB @ 55 Hz) | `1.45` / pre `+2 dB @ 4.5 kHz` | `0.10%` / `0.03%` / `0.05 ms` | Hiss `-62 dBFS`, Dropouts `0.0` |
+| `cassette_type1` | Ferric Type I | `40 Hz` | `13.0 kHz` (+3.5 dB @ 65 Hz) | `2.00` / pre `+3 dB @ 4.0 kHz` | `0.24%` / `0.08%` / `0.12 ms` | Hiss `-54 dBFS`, Dropouts `0.15` |
+| `cassette_lofi` | Worn Lo-Fi | `75 Hz` | `8.5 kHz` (+3 dB @ 95 Hz) | `2.70` / pre `+4 dB @ 3.2 kHz` | `0.45%` / `0.16%` / `0.22 ms` | Hiss `-46 dBFS`, Dropouts `0.65` |
+
+---
+
+## Installation
+
+### Option A: One-Click Windows Setup
+1. Download/extract `SonosStream` to a permanent folder (e.g., `C:\SonosStream`).
+2. Double-click **`install.bat`**.
+   - If Python 3 is not installed, `install.bat` installs Python 3.12 via `winget` — close the window and run `install.bat` once more.
+3. Launch **Sonos Stream** from the Desktop shortcut.
+4. When Windows Firewall prompts on first run, allow Python on **Private networks**.
+
+### Option B: Manual Python Setup (Python 3.10+)
+```powershell
+cd C:\path\to\SonosStream
+py -3 -m pip install -r requirements.txt
+pyw sonos_stream.pyw
+```
+
+### Chrome Video Sync Extension (Optional)
+1. Open `chrome://extensions` in Google Chrome (or Edge/Brave).
+2. Enable **Developer mode** (top right).
+3. Click **Load unpacked** and select `SonosStream\chrome-extension`.
+4. Open any tab with a `<video>` element while Sonos Stream is playing; the status updates to `Chrome: extension connected`.
+
+---
+
+## CLI Usage & Tests
+
+Launch desktop app with preset and format preselected:
+```powershell
+py -3 sonos_stream.pyw --format wav --preset vinyl_classic --seed 42
+```
+
+Process a standalone WAV file offline with any preset:
+```powershell
+py -3 analog_presets.py input.wav output.wav --preset cassette_type1 --seed 42
+```
+
+Run the test suite:
+```powershell
+py -3 -m pytest tests/test_analog_presets.py -v
+```

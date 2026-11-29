@@ -1,0 +1,19 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Diagnostic / runtime logs
+check_rates.txt
+latency_result.txt
+stream_log.txt
+
+# OS metadata
+.DS_Store
+Thumbs.db
