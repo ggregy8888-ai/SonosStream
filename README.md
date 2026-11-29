@@ -105,3 +105,9 @@ Run the test suite:
 ```powershell
 py -3 -m pytest tests/test_analog_presets.py -v
 ```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

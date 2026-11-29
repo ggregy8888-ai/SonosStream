@@ -58,4 +58,10 @@ Instead of looping pre-recorded crackle WAVs, everything is generated determinis
    python analog_presets.py input.wav output.wav --preset vinyl_classic --seed 42
    ```
 
+---
+
+### Links
+* **GitHub Repository:** https://github.com/ggregy8888-ai/SonosStream
+* **Direct ZIP Download:** https://github.com/ggregy8888-ai/SonosStream/archive/refs/heads/main.zip
+
 Happy to answer questions about the Sonos HTTP buffering quirks, WASAPI capture, or the DSP chain!
