@@ -44,7 +44,7 @@ Instead of looping pre-recorded crackle WAVs, everything is generated determinis
 * **4× Oversampled Saturation (`scipy.signal.resample_poly`):** Asymmetric tube/vinyl waveshaping (`tanh` + bias + 5 Hz DC-blocker, plus `>4 kHz` inner-groove saturation on `vinyl_old`) and symmetric tape saturation with HF pre-emphasis/de-emphasis and 3rd-harmonic punch. Includes RMS auto-matching (capped at `+6 dB`).
 * **IIR SOS Filtering:** Sub-HPFs, vinyl elliptical EQ (monoing low frequencies in the Side channel below `120–180 Hz`), cassette head-bump peaking EQ (`55–95 Hz`), and high-cut LPFs.
 * **Catmull-Rom Fractional Delay Wow/Flutter:** Modulated by periodic LFOs (`0.555 Hz` for 33⅓ RPM vinyl, `1.25 Hz` + `6.0–8.5 Hz` flutter for cassette), LPF motor drift, and `0.25 Hz` L/R azimuth drift (`0.05–0.22 ms`).
-* **Procedural Defects:** Poisson/Pareto vinyl dust & pops convolved with damped cantilever resonance kernels (`4.6 kHz` & `1.45 kHz`), `15%` stereo crosstalk, an optional `1.800 s` cyclic scratch, and Wallace-law cassette dropouts (`12 ms` attack / `55 ms` release, `-6 dB` dip + `1.5 kHz` LPF with `±8 ms` L/R skew).
+* **Procedural Defects:** Discrete single-groove vinyl clicks & warm pops convolved with smooth, non-ringing bipolar stylus velocity & RIAA phono thump pulses, `15%` stereo crosstalk, an optional `1.800 s` cyclic scratch, and Wallace-law cassette dropouts (`12 ms` attack / `55 ms` release, `-6 dB` dip + `1.5 kHz` LPF with `±8 ms` L/R skew).
 
 ---
 

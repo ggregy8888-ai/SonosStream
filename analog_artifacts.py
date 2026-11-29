@@ -102,37 +102,43 @@ def generate_tape_hiss(
     return hiss * (target_rms / unit_rms)
 
 
+def _stylus_pulse(t: np.ndarray, tau: float) -> np.ndarray:
+    """Smooth, non-ringing bipolar stylus velocity pulse with exact zero DC integral."""
+    u = t / float(tau)
+    return u * (1.0 - 0.5 * u) * np.exp(-u)
+
+
 def _build_vinyl_kernels(sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
-    """Build damped cantilever resonance kernels for dust (4.6 kHz) and pops (1.45 kHz)."""
-    len_dust = max(8, int(np.ceil(0.014 * sample_rate)))
-    t_dust = np.arange(len_dust, dtype=np.float64) / float(sample_rate)
-    f_dust = min(4600.0, 0.45 * sample_rate)
-    h_dust = np.sin(2.0 * np.pi * f_dust * t_dust) * np.exp(-t_dust / 0.0018)
-    peak_dust = float(np.max(np.abs(h_dust)))
-    if peak_dust > 0.0:
-        h_dust /= peak_dust
+    """Build non-ringing bipolar stylus click (h_sharp) and warm RIAA pop body (h_body) kernels."""
+    len_sharp = max(12, int(np.ceil(0.006 * sample_rate)))
+    t_sharp = np.arange(len_sharp, dtype=np.float64) / float(sample_rate)
+    h_sharp = 0.65 * _stylus_pulse(t_sharp, 0.00019) + 0.35 * _stylus_pulse(t_sharp, 0.00048)
+    peak_sharp = float(np.max(np.abs(h_sharp)))
+    if peak_sharp > 0.0:
+        h_sharp /= peak_sharp
 
-    len_pop = max(8, int(np.ceil(0.035 * sample_rate)))
-    t_pop = np.arange(len_pop, dtype=np.float64) / float(sample_rate)
-    f_pop = min(1450.0, 0.45 * sample_rate)
-    h_pop = np.sin(2.0 * np.pi * f_pop * t_pop) * np.exp(-t_pop / 0.0045)
-    peak_pop = float(np.max(np.abs(h_pop)))
-    if peak_pop > 0.0:
-        h_pop /= peak_pop
+    len_body = max(16, int(np.ceil(0.018 * sample_rate)))
+    t_body = np.arange(len_body, dtype=np.float64) / float(sample_rate)
+    h_body = _stylus_pulse(t_body, 0.00135)
+    peak_body = float(np.max(np.abs(h_body)))
+    if peak_body > 0.0:
+        h_body /= peak_body
 
-    return h_dust, h_pop
+    return h_sharp, h_body
 
 
-def _pareto_second_moment(alpha: float, cap: float, scale: float = 1.0) -> float:
-    """Monte-Carlo-free numerical E[(scale * min(1 + Pareto(alpha), cap))^2] on 200k-point grid."""
-    # Closed-form quantile expectation for X = min(1 + ((1 - u)^(-1/alpha) - 1), cap) = min((1 - u)^(-1/alpha), cap)
-    u = np.linspace(0.0, 1.0, 10000, endpoint=False, dtype=np.float64) + 0.5 / 10000.0
-    x = np.minimum(np.power(1.0 - u, -1.0 / alpha), cap) * scale
+def _power_law_second_moment(base: float, span: float, exponent: float) -> float:
+    """Exact numerical E[(base + span * U^exponent)^2] for U ~ Uniform(0, 1)."""
+    u = np.linspace(0.0, 1.0, 20000, endpoint=False, dtype=np.float64) + 0.5 / 20000.0
+    x = base + span * np.power(u, exponent)
     return float(np.mean(x * x))
 
 
-_DUST_EA2 = _pareto_second_moment(alpha=2.8, cap=10.0, scale=1.0)
-_POP_EA2 = _pareto_second_moment(alpha=3.0, cap=8.0, scale=2.5)
+_CLICK_AMP_EA2 = _power_law_second_moment(base=0.55, span=1.85, exponent=1.8)
+_POP_AMP_EA2 = _power_law_second_moment(base=1.80, span=2.40, exponent=1.4)
+# Uniform(0.10, 0.45): E[r] = 0.275, E[r^2] = (0.10^2 + 0.45^2 + 0.10*0.45) / 3
+_CLICK_BODY_ER = 0.275
+_CLICK_BODY_ER2 = (0.10 * 0.10 + 0.45 * 0.45 + 0.10 * 0.45) / 3.0
 
 
 def _crackle_scale(
@@ -141,64 +147,106 @@ def _crackle_scale(
     pops_per_sec: float,
     level_dbfs: float,
     scratch: bool,
-    h_dust: np.ndarray,
-    h_pop: np.ndarray,
+    h_sharp: np.ndarray,
+    h_body: np.ndarray,
 ) -> float:
     """Compute analytical scaling factor via Campbell's theorem + 15% stereo crosstalk."""
-    e_dust = float(np.sum(h_dust * h_dust))
-    e_pop = float(np.sum(h_pop * h_pop))
+    e_sharp = float(np.sum(h_sharp * h_sharp))
+    e_body = float(np.sum(h_body * h_body))
+    m_len = min(len(h_sharp), len(h_body))
+    e_cross = float(np.sum(h_sharp[:m_len] * h_body[:m_len]))
+
+    e_click_event = _CLICK_AMP_EA2 * (
+        e_sharp + _CLICK_BODY_ER2 * e_body + 2.0 * _CLICK_BODY_ER * e_cross
+    )
+    e_pop_event = _POP_AMP_EA2 * (
+        (0.65 * 0.65) * e_sharp + e_body + 2.0 * 0.65 * e_cross
+    )
+
+    # Each groove defect strikes one 45-degree wall (L or R with p=0.5) + 15% cartridge crosstalk
+    wall_xt_factor = 0.5 * (1.0 + 0.15 * 0.15)
     var_ch = (
-        float(dust_per_sec) * _DUST_EA2 * e_dust
-        + float(pops_per_sec) * _POP_EA2 * e_pop
-    ) / float(sample_rate)
+        wall_xt_factor
+        * (float(dust_per_sec) * e_click_event + float(pops_per_sec) * e_pop_event)
+        / float(sample_rate)
+    )
     if scratch:
-        # 1 event per 1.800 s; average channel pan weight^2 = 0.5 * (0.92^2 + 0.18^2)
-        pan_avg_sq = 0.5 * (0.92 * 0.92 + 0.18 * 0.18)
-        var_scratch = (pan_avg_sq * ((4.0 ** 2) * e_pop + (2.5 ** 2) * e_dust)) / (1.800 * float(sample_rate))
-        var_ch += var_scratch
-    # Stereo crosstalk left = l + 0.15*r multiplies variance of independent channels by (1 + 0.15^2)
-    var_total = var_ch * (1.0 + 0.15 * 0.15)
-    theo_rms = float(np.sqrt(max(var_total, 1e-18)))
+        e_scratch_event = (2.4 ** 2) * e_sharp + (3.2 ** 2) * e_body + 2.0 * 2.4 * 3.2 * e_cross
+        p0 = 0.92 + 0.15 * 0.18
+        p1 = 0.18 + 0.15 * 0.92
+        var_ch += 0.5 * (p0 * p0 + p1 * p1) * e_scratch_event / (1.800 * float(sample_rate))
+
+    theo_rms = float(np.sqrt(max(var_ch, 1e-18)))
     target_rms = 10.0 ** (float(level_dbfs) / 20.0)
     return target_rms / theo_rms
+
+
+def _place_spaced_indices(
+    rng: np.random.Generator,
+    count: int,
+    num_samples: int,
+    min_gap: int,
+) -> np.ndarray:
+    """Draw ``count`` sample indices while spreading close collisions >= min_gap apart when possible."""
+    if count <= 0 or num_samples <= 0:
+        return np.empty(0, dtype=np.int64)
+    idx = np.sort(rng.integers(0, num_samples, size=count))
+    if count <= 1 or min_gap <= 1 or count * min_gap >= num_samples:
+        return idx
+    for i in range(1, count):
+        if idx[i] - idx[i - 1] < min_gap:
+            idx[i] = min(num_samples - 1, idx[i - 1] + min_gap)
+    return idx
 
 
 def generate_vinyl_crackle(
     num_samples: int,
     sample_rate: int,
-    dust_per_sec: float = 18.0,
-    pops_per_sec: float = 0.6,
-    level_dbfs: float = -48.0,
+    dust_per_sec: float = 1.9,
+    pops_per_sec: float = 0.45,
+    level_dbfs: float = -50.5,
     scratch: bool = False,
     seed: int | np.random.Generator = 42,
 ) -> np.ndarray:
-    """Generate procedural vinyl dust, pops, optional 33 1/3 RPM scratch, and 15% stereo crosstalk."""
+    """Generate procedural vinyl clicks, warm pops, optional 33 1/3 RPM scratch, and 15% crosstalk."""
     if num_samples <= 0:
         return np.zeros((0, 2), dtype=np.float64)
 
     gen = _ensure_rng(seed)
-    h_dust, h_pop = _build_vinyl_kernels(sample_rate)
+    h_sharp, h_body = _build_vinyl_kernels(sample_rate)
     duration = float(num_samples) / float(sample_rate)
 
-    dust_trains = np.zeros((num_samples, 2), dtype=np.float64)
-    pop_trains = np.zeros((num_samples, 2), dtype=np.float64)
+    sharp_trains = np.zeros((num_samples, 2), dtype=np.float64)
+    body_trains = np.zeros((num_samples, 2), dtype=np.float64)
 
-    for ch in range(2):
-        if dust_per_sec > 0.0:
-            n_dust = int(gen.poisson(dust_per_sec * duration))
-            if n_dust > 0:
-                idx = gen.integers(0, num_samples, size=n_dust)
-                amp = np.minimum(1.0 + gen.pareto(2.8, size=n_dust), 10.0)
-                sign = gen.choice(np.array([-1.0, 1.0]), size=n_dust)
-                np.add.at(dust_trains[:, ch], idx, amp * sign)
+    if dust_per_sec > 0.0:
+        n_clicks = int(gen.poisson(dust_per_sec * duration))
+        if n_clicks > 0:
+            min_gap = min(
+                int(0.016 * sample_rate),
+                max(0, int(0.25 * sample_rate / max(dust_per_sec, 1.0))),
+            )
+            idx = _place_spaced_indices(gen, n_clicks, num_samples, min_gap)
+            ch = gen.integers(0, 2, size=n_clicks)
+            pol = gen.choice(np.array([-1.0, 1.0]), size=n_clicks, p=[0.30, 0.70])
+            amp = (0.55 + 1.85 * (gen.random(n_clicks) ** 1.8)) * pol
+            body_ratio = gen.uniform(0.10, 0.45, size=n_clicks)
+            np.add.at(sharp_trains, (idx, ch), amp)
+            np.add.at(body_trains, (idx, ch), amp * body_ratio)
 
-        if pops_per_sec > 0.0:
-            n_pops = int(gen.poisson(pops_per_sec * duration))
-            if n_pops > 0:
-                idx = gen.integers(0, num_samples, size=n_pops)
-                amp = 2.5 * np.minimum(1.0 + gen.pareto(3.0, size=n_pops), 8.0)
-                sign = gen.choice(np.array([-1.0, 1.0]), size=n_pops)
-                np.add.at(pop_trains[:, ch], idx, amp * sign)
+    if pops_per_sec > 0.0:
+        n_pops = int(gen.poisson(pops_per_sec * duration))
+        if n_pops > 0:
+            min_gap = min(
+                int(0.030 * sample_rate),
+                max(0, int(0.25 * sample_rate / max(pops_per_sec, 1.0))),
+            )
+            idx = _place_spaced_indices(gen, n_pops, num_samples, min_gap)
+            ch = gen.integers(0, 2, size=n_pops)
+            pol = gen.choice(np.array([-1.0, 1.0]), size=n_pops, p=[0.25, 0.75])
+            amp = (1.80 + 2.40 * (gen.random(n_pops) ** 1.4)) * pol
+            np.add.at(sharp_trains, (idx, ch), 0.65 * amp)
+            np.add.at(body_trains, (idx, ch), amp)
 
     if scratch:
         period = max(1, int(round(1.800 * sample_rate)))
@@ -209,23 +257,23 @@ def generate_vinyl_crackle(
             jitter = int(gen.integers(-12, 13))
             idx = pos + jitter
             if 0 <= idx < num_samples:
-                pop_trains[idx, 0] += 4.0 * pan[0]
-                pop_trains[idx, 1] += 4.0 * pan[1]
-                dust_trains[idx, 0] += 2.5 * pan[0]
-                dust_trains[idx, 1] += 2.5 * pan[1]
+                sharp_trains[idx, 0] += 2.4 * pan[0]
+                sharp_trains[idx, 1] += 2.4 * pan[1]
+                body_trains[idx, 0] += 3.2 * pan[0]
+                body_trains[idx, 1] += 3.2 * pan[1]
             pos += period
 
     raw = np.empty((num_samples, 2), dtype=np.float64)
-    for ch in range(2):
-        c_dust = signal.fftconvolve(dust_trains[:, ch], h_dust, mode="full")[:num_samples]
-        c_pop = signal.fftconvolve(pop_trains[:, ch], h_pop, mode="full")[:num_samples]
-        raw[:, ch] = c_dust + c_pop
+    for ch_i in range(2):
+        c_sharp = signal.fftconvolve(sharp_trains[:, ch_i], h_sharp, mode="full")[:num_samples]
+        c_body = signal.fftconvolve(body_trains[:, ch_i], h_body, mode="full")[:num_samples]
+        raw[:, ch_i] = c_sharp + c_body
 
     out = np.empty_like(raw)
     out[:, 0] = raw[:, 0] + 0.15 * raw[:, 1]
     out[:, 1] = raw[:, 1] + 0.15 * raw[:, 0]
 
-    scale = _crackle_scale(sample_rate, dust_per_sec, pops_per_sec, level_dbfs, scratch, h_dust, h_pop)
+    scale = _crackle_scale(sample_rate, dust_per_sec, pops_per_sec, level_dbfs, scratch, h_sharp, h_body)
     return out * scale
 
 
@@ -337,7 +385,7 @@ class StreamingTapeHiss:
 
 
 class StreamingVinylCrackle:
-    """Stateful block-by-block vinyl crackle generator with overlap-add kernel tails."""
+    """Stateful block-by-block vinyl click & pop generator with overlap-add kernel tails."""
 
     def __init__(
         self,
@@ -353,14 +401,24 @@ class StreamingVinylCrackle:
         self.pops_per_sec = float(pops_per_sec)
         self.scratch = bool(scratch)
         self.rng = rng
-        self.h_dust, self.h_pop = _build_vinyl_kernels(self.sample_rate)
+        self.h_sharp, self.h_body = _build_vinyl_kernels(self.sample_rate)
         self.scale = _crackle_scale(
             self.sample_rate, self.dust_per_sec, self.pops_per_sec, level_dbfs, self.scratch,
-            self.h_dust, self.h_pop,
+            self.h_sharp, self.h_body,
         )
-        self.tail_dust = np.zeros((len(self.h_dust) - 1, 2), dtype=np.float64)
-        self.tail_pop = np.zeros((len(self.h_pop) - 1, 2), dtype=np.float64)
+        self.tail_sharp = np.zeros((len(self.h_sharp) - 1, 2), dtype=np.float64)
+        self.tail_body = np.zeros((len(self.h_body) - 1, 2), dtype=np.float64)
         self.sample_pos = 0
+        self.last_click_pos = -self.sample_rate
+        self.last_pop_pos = -self.sample_rate
+        self.min_click_gap = min(
+            int(0.016 * self.sample_rate),
+            max(0, int(0.25 * self.sample_rate / max(self.dust_per_sec, 1.0))),
+        )
+        self.min_pop_gap = min(
+            int(0.030 * self.sample_rate),
+            max(0, int(0.25 * self.sample_rate / max(self.pops_per_sec, 1.0))),
+        )
         self.period = max(1, int(round(1.800 * self.sample_rate)))
         self.next_scratch_base = int(round(0.45 * self.sample_rate)) % self.period
         self.next_scratch_pos = self.next_scratch_base + int(self.rng.integers(-12, 13))
@@ -371,64 +429,85 @@ class StreamingVinylCrackle:
             return np.zeros((0, 2), dtype=np.float64)
 
         duration = float(num_samples) / float(self.sample_rate)
-        dust_trains = np.zeros((num_samples, 2), dtype=np.float64)
-        pop_trains = np.zeros((num_samples, 2), dtype=np.float64)
+        sharp_trains = np.zeros((num_samples, 2), dtype=np.float64)
+        body_trains = np.zeros((num_samples, 2), dtype=np.float64)
 
-        for ch in range(2):
-            if self.dust_per_sec > 0.0:
-                n_dust = int(self.rng.poisson(self.dust_per_sec * duration))
-                if n_dust > 0:
-                    idx = self.rng.integers(0, num_samples, size=n_dust)
-                    amp = np.minimum(1.0 + self.rng.pareto(2.8, size=n_dust), 10.0)
-                    sign = self.rng.choice(np.array([-1.0, 1.0]), size=n_dust)
-                    np.add.at(dust_trains[:, ch], idx, amp * sign)
-            if self.pops_per_sec > 0.0:
-                n_pops = int(self.rng.poisson(self.pops_per_sec * duration))
-                if n_pops > 0:
-                    idx = self.rng.integers(0, num_samples, size=n_pops)
-                    amp = 2.5 * np.minimum(1.0 + self.rng.pareto(3.0, size=n_pops), 8.0)
-                    sign = self.rng.choice(np.array([-1.0, 1.0]), size=n_pops)
-                    np.add.at(pop_trains[:, ch], idx, amp * sign)
+        if self.dust_per_sec > 0.0:
+            n_clicks = int(self.rng.poisson(self.dust_per_sec * duration))
+            if n_clicks > 0:
+                idx = np.sort(self.rng.integers(0, num_samples, size=n_clicks))
+                ch = self.rng.integers(0, 2, size=n_clicks)
+                pol = self.rng.choice(np.array([-1.0, 1.0]), size=n_clicks, p=[0.30, 0.70])
+                amp = (0.55 + 1.85 * (self.rng.random(n_clicks) ** 1.8)) * pol
+                body_ratio = self.rng.uniform(0.10, 0.45, size=n_clicks)
+                for k in range(n_clicks):
+                    pos_abs = self.sample_pos + int(idx[k])
+                    if pos_abs - self.last_click_pos < self.min_click_gap:
+                        pos_abs = self.last_click_pos + self.min_click_gap
+                    rel = pos_abs - self.sample_pos
+                    if 0 <= rel < num_samples:
+                        c_i = int(ch[k])
+                        sharp_trains[rel, c_i] += amp[k]
+                        body_trains[rel, c_i] += amp[k] * body_ratio[k]
+                        self.last_click_pos = pos_abs
+
+        if self.pops_per_sec > 0.0:
+            n_pops = int(self.rng.poisson(self.pops_per_sec * duration))
+            if n_pops > 0:
+                idx = np.sort(self.rng.integers(0, num_samples, size=n_pops))
+                ch = self.rng.integers(0, 2, size=n_pops)
+                pol = self.rng.choice(np.array([-1.0, 1.0]), size=n_pops, p=[0.25, 0.75])
+                amp = (1.80 + 2.40 * (self.rng.random(n_pops) ** 1.4)) * pol
+                for k in range(n_pops):
+                    pos_abs = self.sample_pos + int(idx[k])
+                    if pos_abs - self.last_pop_pos < self.min_pop_gap:
+                        pos_abs = self.last_pop_pos + self.min_pop_gap
+                    rel = pos_abs - self.sample_pos
+                    if 0 <= rel < num_samples:
+                        c_i = int(ch[k])
+                        sharp_trains[rel, c_i] += 0.65 * amp[k]
+                        body_trains[rel, c_i] += amp[k]
+                        self.last_pop_pos = pos_abs
 
         if self.scratch:
             block_end = self.sample_pos + num_samples
             while self.next_scratch_pos < block_end:
                 rel = self.next_scratch_pos - self.sample_pos
                 if 0 <= rel < num_samples:
-                    pop_trains[rel, 0] += 4.0 * self.scratch_pan[0]
-                    pop_trains[rel, 1] += 4.0 * self.scratch_pan[1]
-                    dust_trains[rel, 0] += 2.5 * self.scratch_pan[0]
-                    dust_trains[rel, 1] += 2.5 * self.scratch_pan[1]
+                    sharp_trains[rel, 0] += 2.4 * self.scratch_pan[0]
+                    sharp_trains[rel, 1] += 2.4 * self.scratch_pan[1]
+                    body_trains[rel, 0] += 3.2 * self.scratch_pan[0]
+                    body_trains[rel, 1] += 3.2 * self.scratch_pan[1]
                 self.next_scratch_base += self.period
                 self.next_scratch_pos = self.next_scratch_base + int(self.rng.integers(-12, 13))
 
         self.sample_pos += num_samples
 
         raw = np.empty((num_samples, 2), dtype=np.float64)
-        ld = len(self.h_dust) - 1
-        lp = len(self.h_pop) - 1
-        new_tail_dust = np.zeros((ld, 2), dtype=np.float64)
-        new_tail_pop = np.zeros((lp, 2), dtype=np.float64)
+        ls = len(self.h_sharp) - 1
+        lb = len(self.h_body) - 1
+        new_tail_sharp = np.zeros((ls, 2), dtype=np.float64)
+        new_tail_body = np.zeros((lb, 2), dtype=np.float64)
 
-        for ch in range(2):
-            cd = signal.fftconvolve(dust_trains[:, ch], self.h_dust, mode="full")
-            cp = signal.fftconvolve(pop_trains[:, ch], self.h_pop, mode="full")
-            take_d = min(ld, num_samples)
-            cd[:take_d] += self.tail_dust[:take_d, ch]
-            if num_samples < ld:
-                new_tail_dust[: ld - num_samples, ch] += self.tail_dust[num_samples:, ch]
-            new_tail_dust[:, ch] += cd[num_samples : num_samples + ld]
+        for ch_i in range(2):
+            cs = signal.fftconvolve(sharp_trains[:, ch_i], self.h_sharp, mode="full")
+            cb = signal.fftconvolve(body_trains[:, ch_i], self.h_body, mode="full")
+            take_s = min(ls, num_samples)
+            cs[:take_s] += self.tail_sharp[:take_s, ch_i]
+            if num_samples < ls:
+                new_tail_sharp[: ls - num_samples, ch_i] += self.tail_sharp[num_samples:, ch_i]
+            new_tail_sharp[:, ch_i] += cs[num_samples : num_samples + ls]
 
-            take_p = min(lp, num_samples)
-            cp[:take_p] += self.tail_pop[:take_p, ch]
-            if num_samples < lp:
-                new_tail_pop[: lp - num_samples, ch] += self.tail_pop[num_samples:, ch]
-            new_tail_pop[:, ch] += cp[num_samples : num_samples + lp]
+            take_b = min(lb, num_samples)
+            cb[:take_b] += self.tail_body[:take_b, ch_i]
+            if num_samples < lb:
+                new_tail_body[: lb - num_samples, ch_i] += self.tail_body[num_samples:, ch_i]
+            new_tail_body[:, ch_i] += cb[num_samples : num_samples + lb]
 
-            raw[:, ch] = cd[:num_samples] + cp[:num_samples]
+            raw[:, ch_i] = cs[:num_samples] + cb[:num_samples]
 
-        self.tail_dust = new_tail_dust
-        self.tail_pop = new_tail_pop
+        self.tail_sharp = new_tail_sharp
+        self.tail_body = new_tail_body
 
         out = np.empty_like(raw)
         out[:, 0] = raw[:, 0] + 0.15 * raw[:, 1]

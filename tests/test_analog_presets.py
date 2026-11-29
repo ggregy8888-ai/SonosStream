@@ -228,6 +228,28 @@ def test_vinyl_crackle_levels_crosstalk_and_scratch_period():
     assert np.all(np.abs(diffs_s - 1.800) < 0.01)
 
 
+def test_vinyl_clicks_are_discrete_non_ringing_pulses():
+    sr = 48000
+    cfg = PRESET_CONFIGS["vinyl_classic"]
+    clicks = generate_vinyl_crackle(
+        sr * 8,
+        sr,
+        dust_per_sec=cfg.dust_per_sec,
+        pops_per_sec=cfg.pops_per_sec,
+        level_dbfs=cfg.crackle_dbfs,
+        scratch=cfg.scratch,
+        seed=42,
+    )
+    # Discrete clicks must leave >90% of samples completely quiet between events (not continuous crackle)
+    quiet_ratio = float(np.mean(np.max(np.abs(clicks), axis=1) < 2e-4))
+    assert quiet_ratio > 0.90
+
+    # Warm woody/phono click & pop body (80-2500 Hz) must dominate over 4.5-12 kHz static fizz
+    body_rms = _band_rms(clicks, sr, 80.0, 2500.0)
+    fizz_rms = _band_rms(clicks, sr, 4500.0, 12000.0)
+    assert body_rms > 3.0 * fizz_rms
+
+
 def test_pink_noise_and_tape_hiss_calibration():
     sr = 48000
     n = sr * 4

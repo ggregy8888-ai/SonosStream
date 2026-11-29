@@ -50,15 +50,15 @@ Every artifact is synthesized mathematically and deterministically from `--seed`
 - **SOS IIR Filtering:** All sub-HPFs, elliptical Side-channel bass monoing (`120–180 Hz`), tape head-bump peaking EQ (`55–95 Hz`), and high-cut LPFs use `scipy.signal.butter(..., output="sos")` / RBJ biquads and `sosfilt`.
 - **Organic Wow, Flutter & Azimuth Drift:** Fractional delay line using 4-point Catmull-Rom cubic interpolation modulated by periodic LFOs (`0.555 Hz` for 33⅓ RPM vinyl; `1.25 Hz` + `6.0–8.5 Hz` flutter for cassette) plus LPF random motor drift and `0.25 Hz` L/R azimuth skew (`0.05–0.22 ms`).
 - **Procedural Artifacts:**
-  - *Vinyl crackle:* Poisson dust & pop impulse trains with Pareto-distributed amplitudes convolved (`fftconvolve`) against damped cantilever resonance kernels (`4.6 kHz` / `1.8 ms` and `1.45 kHz` / `4.5 ms`), `15%` L/R crosstalk, Campbell-theorem analytical RMS scaling, and an optional `1.800 s` (`±12` samples jitter) panned scratch.
+  - *Vinyl clicks & pops:* Discrete single-groove Poisson events convolved (`fftconvolve`) against smooth, non-ringing bipolar stylus velocity & RIAA phono low-mid pulses, per-click body variation, `15%` L/R cartridge crosstalk, Campbell-theorem analytical RMS scaling, and an optional `1.800 s` (`±12` samples jitter) panned 33⅓ RPM scratch.
   - *Cassette dropouts:* Wallace spacing-loss Poisson events with asymmetric raised-cosine envelopes (`12 ms` attack / `55 ms` release), up to `-6 dB` broadband dip, `1.5 kHz` LPF HF loss, and `±8 ms` L/R stereo skew.
 
 | Preset | Media | HPF | LPF / Shelf | Sat Drive | Wow / Flutter / Azimuth | Noise / Artifacts |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `none` | Bypass | — | — | — | — | — |
-| `vinyl_new` | Mint 180g LP | `22 Hz` | `17.5 kHz` | `1.25` / bias `0.03` | `0.08%` | Pink `-68 dBFS`, Crackle `-58 dBFS` |
-| `vinyl_classic` | '80s Used LP | `28 Hz` | `14.5 kHz`, `-1.5 dB @ 9 kHz` | `1.75` / bias `0.06` | `0.18%` | Pink `-60 dBFS`, Crackle `-48 dBFS` |
-| `vinyl_old` | Worn Vintage LP | `45 Hz` | `11.0 kHz`, `-2.5 dB @ 6 kHz` | `2.30` / bias `0.10` + `>4 kHz` | `0.38%` | Pink `-52 dBFS`, Crackle `-40 dBFS` + cyclic scratch |
+| `vinyl_new` | Mint 180g LP | `22 Hz` | `17.5 kHz` | `1.25` / bias `0.03` | `0.08%` | Pink `-68 dBFS`, Clicks `-59 dBFS` |
+| `vinyl_classic` | '80s Used LP | `28 Hz` | `14.5 kHz`, `-1.5 dB @ 9 kHz` | `1.75` / bias `0.06` | `0.18%` | Pink `-60 dBFS`, Clicks `-50.5 dBFS` |
+| `vinyl_old` | Worn Vintage LP | `45 Hz` | `11.0 kHz`, `-2.5 dB @ 6 kHz` | `2.30` / bias `0.10` + `>4 kHz` | `0.38%` | Pink `-52 dBFS`, Clicks `-43.5 dBFS` + cyclic scratch |
 | `cassette_type2` | Chrome CrO₂ | `30 Hz` | `15.5 kHz` (+2 dB @ 55 Hz) | `1.45` / pre `+2 dB @ 4.5 kHz` | `0.10%` / `0.03%` / `0.05 ms` | Hiss `-62 dBFS`, Dropouts `0.0` |
 | `cassette_type1` | Ferric Type I | `40 Hz` | `13.0 kHz` (+3.5 dB @ 65 Hz) | `2.00` / pre `+3 dB @ 4.0 kHz` | `0.24%` / `0.08%` / `0.12 ms` | Hiss `-54 dBFS`, Dropouts `0.15` |
 | `cassette_lofi` | Worn Lo-Fi | `75 Hz` | `8.5 kHz` (+3 dB @ 95 Hz) | `2.70` / pre `+4 dB @ 3.2 kHz` | `0.45%` / `0.16%` / `0.22 ms` | Hiss `-46 dBFS`, Dropouts `0.65` |
