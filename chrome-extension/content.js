@@ -8,7 +8,7 @@
   // Capture EVERY video frame at its native cadence (30/60 fps) and render it
   // exactly delayMs after the browser's scheduled presentation timestamp.
   const MAX_WIDTH = 1920;
-  const MEMORY_BUDGET_BYTES = 2000 * 1024 * 1024;
+  const MEMORY_BUDGET_BYTES = 128 * 1024 * 1024;
   const MAX_PENDING_CAPTURES = 4;
   const RETENTION_MARGIN_MS = 500;
 
@@ -27,6 +27,7 @@
   let frameInterval = 1000 / 30;  // estimated frame duration, refined dynamically from video metadata
   let lastFrameTime = 0;
   let rafId = null;
+  let videoFrameId = null;
   let generation = 0;          // invalidates stale callbacks after switching videos
   const broken = new WeakSet();
 
@@ -56,6 +57,7 @@
       position: "absolute",
       pointerEvents: "none",
       background: "#000",
+      visibility: "hidden",
       objectFit: "contain",
       margin: "0",
       padding: "0",
@@ -80,22 +82,23 @@
     });
     canvas.insertAdjacentElement("afterend", badge);
 
-    position();
+    syncFullscreen();
     const gen = generation;
     const onFrame = (now, meta) => {
       if (gen !== generation || !enabled) return;
-      v.requestVideoFrameCallback(onFrame);
+      videoFrameId = v.requestVideoFrameCallback(onFrame);
       capture(v, gen, (meta && meta.expectedDisplayTime) || now);
     };
-    v.requestVideoFrameCallback(onFrame);
+    videoFrameId = v.requestVideoFrameCallback(onFrame);
     rafId = requestAnimationFrame(render);
     showBadge();
   }
 
   function detach() {
     generation++;
-    if (rafId) cancelAnimationFrame(rafId);
-    rafId = null;
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    if (videoFrameId !== null) video.cancelVideoFrameCallback(videoFrameId);
+    rafId = videoFrameId = null;
     discardFrames(frames.length);
     lastDrawnTime = -Infinity;
     lastFrameTime = 0;
@@ -105,13 +108,31 @@
     canvas = ctx = badge = video = null;
   }
 
+  function syncFullscreen() {
+    if (!video || !canvas || !canvas.showPopover) return;
+    if (document.fullscreenElement === video) {
+      // A sibling normally sits behind a native fullscreen <video>.
+      canvas.popover = "manual";
+      canvas.style.position = "fixed";
+      canvas.style.inset = "auto";
+      if (!canvas.matches(":popover-open")) canvas.showPopover();
+    } else if (canvas.popover) {
+      if (canvas.matches(":popover-open")) canvas.hidePopover();
+      canvas.removeAttribute("popover");
+      canvas.style.position = "absolute";
+      canvas.style.inset = "";
+    }
+    position();
+  }
+
   function position() {
     if (!video || !canvas) return;
     const s = canvas.style;
-    const left = video.offsetLeft + "px";
-    const top = video.offsetTop + "px";
-    const w = video.offsetWidth + "px";
-    const h = video.offsetHeight + "px";
+    const rect = canvas.popover ? video.getBoundingClientRect() : null;
+    const left = (rect ? rect.left : video.offsetLeft) + "px";
+    const top = (rect ? rect.top : video.offsetTop) + "px";
+    const w = (rect ? rect.width : video.offsetWidth) + "px";
+    const h = (rect ? rect.height : video.offsetHeight) + "px";
     if (s.left !== left) s.left = left;
     if (s.top !== top) s.top = top;
     if (s.width !== w) s.width = w;
@@ -219,6 +240,7 @@
       canvas.height = bmp.height;
     }
     ctx.drawImage(bmp, 0, 0);
+    if (canvas.style.visibility === "hidden") canvas.style.visibility = "visible";
     lastDrawnTime = t;
     discardFrames(idx + 1);
   }
@@ -231,6 +253,7 @@
     } catch (e) {
       st = null; // extension was reloaded; page recovers automatically on reload
     }
+    if (document.hidden) return;
     const on = !!(st && st.playing && st.video_delay_enabled);
     if (st && Number.isFinite(st.video_delay_ms)) {
       const nextDelay = Math.max(0, Math.min(5000, st.video_delay_ms));
@@ -254,8 +277,17 @@
 
   function tick() {
     // poll the desktop app only when a <video> element exists or delay is active
-    if (document.querySelector("video") || enabled) poll();
+    if (!document.hidden && (enabled || document.querySelector("video"))) poll();
   }
+  document.addEventListener("fullscreenchange", syncFullscreen);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      enabled = false;
+      detach();
+    } else {
+      tick();
+    }
+  });
   setInterval(tick, 1000);
   tick();
 })();

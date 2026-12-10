@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sonos Stream</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+    body { box-sizing: border-box; margin: 0; padding: 16px; width: 290px; }
+    h1 { margin: 0; font-size: 17px; }
+    p { margin: 8px 0 12px; }
+    button {
+      width: 100%; padding: 8px; border: 0; border-radius: 6px;
+      background: #245c9e; color: white; font: inherit; font-weight: 600;
+    }
+    button:disabled { opacity: 0.6; }
+    button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+    #status { margin-bottom: 0; min-height: 3em; }
+  </style>
+</head>
+<body>
+  <h1>Sonos Stream</h1>
+  <p>Pause other audio and place the Windows microphone near Sonos.</p>
+  <button id="calibrate" type="button" disabled>Measure delay</button>
+  <p id="status" role="status">Connecting to Sonos Stream...</p>
+  <script src="popup.js"></script>
+</body>
+</html>

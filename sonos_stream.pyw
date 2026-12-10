@@ -29,6 +29,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from analog_presets import PRESET_CHOICES, PRESET_CONFIGS, AnalogPresetStreamProcessor
+from latency_calibration import LatencyCalibration, VIDEO_API_PORTS
 
 APP_NAME = "Sonos Stream"
 SAMPLE_RATE = 44100
@@ -37,7 +38,6 @@ BLOCK_FRAMES = 1024            # ~21-23 ms per capture block
 BITRATE_KBPS = 320
 SEND_BUFFER_BYTES = 8 * 1024   # small Windows socket buffer so lag cannot hide inside it
 SILENCE_TIMEOUT = 0.025        # 25 ms instead of 250 ms prevents buffer jumps on pauses
-VIDEO_API_PORTS = (8765, 8766, 8767, 8768)
 
 # Stream formats: WAV (lowest latency), 24-bit FLAC, MP3 320 kbps
 FORMATS = {
@@ -62,6 +62,7 @@ FORMATS = {
 }
 DEFAULT_FORMAT = "wav"
 API_PATH = "/api/state"
+CALIBRATE_PATH = "/api/calibrate"
 VIDEO_DELAY_MAX = 5.0          # seconds
 
 # Thresholds for silent automatic latency resync (without switching formats)
@@ -362,15 +363,43 @@ class VideoStateHandler(BaseHTTPRequestHandler):
     timeout = 1.0
 
     def do_GET(self):
-        if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+        if not self._local_host():
             self.send_error(400)
             return
         if self.path.split("?", 1)[0] != API_PATH:
             self.send_error(404)
             return
-        body = json.dumps(self.server.state_fn()).encode("utf-8")
         self.server.last_api_hit = time.monotonic()
-        self.send_response(200)
+        self._json(200, self.server.state_fn())
+
+    def do_POST(self):
+        if not self._local_host():
+            self.send_error(400)
+            return
+        path, _, query = self.path.partition("?")
+        if path != CALIBRATE_PATH or query not in ("", "apply=0") or self.server.calibrate_fn is None:
+            self.send_error(404)
+            return
+        # A regular web page cannot add this header without a CORS preflight.
+        origin = self.headers.get("Origin")
+        if self.headers.get("X-Sonos-Calibration") != "1" or (
+            origin and not origin.startswith("chrome-extension://")
+        ):
+            self.send_error(403)
+            return
+        try:
+            self.server.calibrate_fn(apply=query != "apply=0")
+        except RuntimeError as e:
+            self._json(409, {"message": str(e)})
+            return
+        self._json(202, {"status": "running"})
+
+    def _local_host(self):
+        return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+    def _json(self, status, data):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
@@ -405,13 +434,14 @@ def start_http_server(broadcaster, stopping, *, host="127.0.0.1", allowed_client
     return srv
 
 
-def start_video_api(state_fn):
+def start_video_api(state_fn, calibrate_fn=None):
     for port in VIDEO_API_PORTS:
         try:
             srv = SonosHTTPServer(("127.0.0.1", port), VideoStateHandler)
         except OSError:
             continue
         srv.state_fn = state_fn
+        srv.calibrate_fn = calibrate_fn
         srv.last_api_hit = 0.0
         srv.start_serving()
         return srv
@@ -464,7 +494,7 @@ def capture_soundcard(source_id, pcm_q, stop, fmt=None):
     mic = sc.get_microphone(source_id, include_loopback=True)
     rate = device_rate(mic) or SAMPLE_RATE
     if fmt is not None:
-        fmt["rate"] = rate
+        fmt.update(rate=rate, loopback=mic.isloopback)
     ch = 2 if mic.channels >= 2 else 1
     with mic.recorder(samplerate=rate, channels=ch, blocksize=BLOCK_FRAMES) as rec:
         while not stop.is_set():
@@ -689,6 +719,8 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
             if fmt and fmt.get("rate"):
                 break
     rate = (fmt or {}).get("rate") or SAMPLE_RATE
+    if ctrl is not None:
+        ctrl["encode_rate"] = rate
 
     active_fmt = out_fmt if out_fmt in OUTPUTS else DEFAULT_FORMAT
     out = OUTPUTS[active_fmt](broadcaster, rate)
@@ -736,7 +768,10 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                 from_capture = True
             else:
                 try:
-                    block = pcm_q.get(timeout=SILENCE_TIMEOUT)
+                    # On a capture gap, wait only until the next block is due.
+                    elapsed = time.monotonic() - clock_t0
+                    until_due = (emitted_frames + BLOCK_FRAMES) / rate - elapsed
+                    block = pcm_q.get(timeout=min(SILENCE_TIMEOUT, max(0.0, until_due)))
                     from_capture = True
                 except queue.Empty:
                     from_capture = False
@@ -744,6 +779,11 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                     deficit = int((now - clock_t0) * rate) - emitted_frames
                     if deficit < BLOCK_FRAMES // 2:
                         continue
+                    # Avoid a large catch-up burst after Windows resumes from sleep.
+                    max_deficit = rate // 4
+                    if deficit > max_deficit:
+                        clock_t0 += (deficit - max_deficit) / rate
+                        deficit = max_deficit
                     n_sil = min(BLOCK_FRAMES, deficit)
                     block = silence_chunk[:n_sil]
 
@@ -782,6 +822,9 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                 skip_xfade_next = False
             if len(x) >= 64:
                 prev_tail = x[-64:].copy()
+            calibration = ctrl.get("calibration") if ctrl is not None else None
+            if calibration is not None and calibration.busy:
+                x = calibration.mix(x)
             out.write(x)
             emitted_frames += len(x)
     finally:
@@ -804,6 +847,7 @@ class AudioStreamer:
         self._ctrl = {"reinit_req": None, "dry_silence_s": 0.0}
         self._operation_lock = threading.Lock()
         self._workers = []
+        self._calibration_worker = None
         self._coordinator = None
         self._last_sync_at = 0.0
         self._needs_resync = False
@@ -817,6 +861,45 @@ class AudioStreamer:
     @property
     def last_api_hit(self):
         return self.video_server.last_api_hit if self.video_server else 0.0
+
+    @property
+    def calibration(self):
+        return self._ctrl.get("calibration")
+
+    def start_calibration(self, session, *, apply=True):
+        if not self._operation_lock.acquire(blocking=False):
+            raise RuntimeError("Wait for the current playback operation to finish.")
+        try:
+            if session is not self.stop_event or session.is_set() or self.server is None:
+                raise RuntimeError("Start Sonos playback before calibrating.")
+            if not self.fmt.get("loopback"):
+                raise RuntimeError("Choose a System audio source before calibrating.")
+            if not self.broadcaster.count():
+                raise RuntimeError("Wait for the Sonos speaker to connect before calibrating.")
+            if self.calibration is not None and self.calibration.busy:
+                raise RuntimeError("Calibration is already running.")
+            if self._calibration_worker is not None and self._calibration_worker.is_alive():
+                raise RuntimeError("The previous measurement is still closing the microphone. Try again.")
+            calibration = LatencyCalibration(self._ctrl["encode_rate"], session, VIDEO_DELAY_MAX, apply=apply)
+            self._ctrl["calibration"] = calibration
+
+            def work():
+                if session.is_set() or not calibration.busy:
+                    return
+                try:
+                    import soundcard as sc
+
+                    mic = sc.default_microphone()
+                    if mic is None:
+                        raise RuntimeError("Choose a default microphone in Windows settings.")
+                    calibration.record(mic, device_rate(mic) or 48000)
+                except Exception as e:
+                    calibration.cancel(f"Could not open the Windows microphone: {e}")
+
+            self._calibration_worker = threading.Thread(target=work, daemon=True)
+            self._calibration_worker.start()
+        finally:
+            self._operation_lock.release()
 
     def start(
         self,
@@ -844,13 +927,17 @@ class AudioStreamer:
             self._ctrl = {"reinit_req": None, "dry_silence_s": 0.0}
             self._last_sync_at = time.monotonic()
             self._needs_resync = False
+            self._stream_uris = set()
 
             coordinator = sonos_coordinator(speaker_ip) if speaker_ip else None
             host = local_ip_towards(coordinator.ip_address) if coordinator else "127.0.0.1"
             allowed_clients = (speaker_ip, coordinator.ip_address) if coordinator else ("127.0.0.1",)
             broadcaster.reset(need_preamble=True, fmt=self.out_fmt)
             self.server = start_http_server(broadcaster, stop, host=host, allowed_clients=allowed_clients)
-            self.video_server = start_video_api(state_fn) if state_fn else None
+            def calibrate(*, apply):
+                self.start_calibration(stop, apply=apply)
+
+            self.video_server = start_video_api(state_fn, calibrate) if state_fn else None
 
             def run_capture():
                 try:
@@ -890,6 +977,7 @@ class AudioStreamer:
         url = f"http://{host}:{port}{FORMATS[self.out_fmt]['path']}"
         if refresh:
             url += f"?r={int(time.monotonic() * 1000)}"
+        self._stream_uris.add(url)
         LOG.write(f"Sonos play_uri {url}")
         sonos_play(self.speaker_ip, url, self.out_fmt, coordinator=coordinator)
 
@@ -899,10 +987,17 @@ class AudioStreamer:
         with self._operation_lock:
             if session is not self.stop_event or session.is_set() or self.server is None:
                 return False
+            if self.calibration is not None and self.calibration.busy:
+                if reason == "auto-pause":
+                    return False
+                self.calibration.cancel("Calibration interrupted by a playback reset. Try again.")
             target_fmt = new_fmt if new_fmt in FORMATS else self.out_fmt
             if self.broadcaster.error:
                 raise RuntimeError(self.broadcaster.error)
             coordinator = sonos_coordinator(self.speaker_ip) if self.speaker_ip else None
+            if reason == "auto-pause" and coordinator is not None:
+                if not owns_sonos_stream(coordinator, self._stream_uris):
+                    return False
             done = threading.Event()
             self._ctrl["reinit_req"] = {"fmt": target_fmt, "done": done}
             if session.is_set():
@@ -916,6 +1011,8 @@ class AudioStreamer:
                 raise RuntimeError(self.broadcaster.error)
             self.out_fmt = target_fmt
             if coordinator is not None:
+                if reason == "auto-pause" and not owns_sonos_stream(coordinator, self._stream_uris):
+                    return False
                 try:
                     self._play_on_sonos(coordinator, refresh=True)
                 except Exception as e:
@@ -977,13 +1074,15 @@ class AudioStreamer:
 
             if (
                 self.auto_resync
+                and (self.calibration is None or not self.calibration.busy)
                 and self._needs_resync
                 and since_sync >= AUTO_RESYNC_COOLDOWN_S
                 and self._ctrl.get("dry_silence_s", 0.0) >= AUTO_RESYNC_SILENCE_S
             ):
                 LOG.write("AUTO-RESYNC latency during pause (silent resync)")
                 try:
-                    self.resync(reason="auto-pause", session=stop)
+                    if not self.resync(reason="auto-pause", session=stop):
+                        self._last_sync_at = time.monotonic()
                 except Exception as e:
                     if not stop.is_set():
                         LOG.write(f"AUTO-RESYNC failed: {e}")
@@ -996,6 +1095,8 @@ class AudioStreamer:
             if session is not self.stop_event:
                 return
             LOG.write("STOP")
+            if self.calibration is not None:
+                self.calibration.cancel("Playback stopped during calibration.")
             self.broadcaster.ready.set()
             for srv in (self.server, self.video_server):
                 if srv is not None:
@@ -1009,7 +1110,7 @@ class AudioStreamer:
                     LOG.write(f"Worker did not stop in time: {worker.name}")
             self._workers.clear()
             if self._coordinator is not None:
-                sonos_stop(self.speaker_ip, coordinator=self._coordinator)
+                sonos_stop(self._coordinator, self._stream_uris)
                 self._coordinator = None
             LOG.close()
 
@@ -1068,12 +1169,22 @@ def sonos_play(speaker_ip, url, out_fmt=DEFAULT_FORMAT, *, coordinator=None):
         coord.play_uri(url, meta=didl_for(url, title, FORMATS[out_fmt]["mime"]))
 
 
-def sonos_stop(speaker_ip, *, coordinator=None):
+def owns_sonos_stream(coordinator, stream_uris):
     try:
-        coord = coordinator if coordinator is not None else sonos_coordinator(speaker_ip)
-        coord.stop()
+        uri = coordinator.get_current_media_info()["uri"]
+        if uri.startswith("x-rincon-mp3radio:"):
+            uri = "http:" + uri.removeprefix("x-rincon-mp3radio:")
+        return uri in stream_uris
     except Exception:
-        pass
+        return False
+
+
+def sonos_stop(coordinator, stream_uris):
+    if owns_sonos_stream(coordinator, stream_uris):
+        try:
+            coordinator.stop()
+        except Exception:
+            pass
 
 
 def sonos_get_volume(speaker_ip):
@@ -1124,6 +1235,7 @@ def main(argv=None):
         "playing": False,
         "transition": None,
         "closing": False,
+        "discovering": False,
         "started_at": 0.0,
         "sources": [],
         "speakers": [],
@@ -1234,8 +1346,24 @@ def main(argv=None):
     vol_nudge.grid(row=1, column=1, sticky="e", pady=(4, 0))
 
     # --- Chrome video delay (saved per stream format)
+    room_delays = settings.get("video_calibrations_ms")
+    if not isinstance(room_delays, dict):
+        room_delays = {}
+        settings["video_calibrations_ms"] = room_delays
+
+    def active_room():
+        return state["room"] if state["playing"] else speaker_var.get()
+
+    def delays_for_room():
+        delays = room_delays.get(active_room())
+        return delays if isinstance(delays, dict) else {}
+
     def delay_for(fmt):
-        return float(settings.get(f"video_delay_{fmt}", settings.get("video_delay", 2.0)))
+        measured = delays_for_room().get(fmt)
+        if isinstance(measured, int) and 0 <= measured <= VIDEO_DELAY_MAX * 1000:
+            return measured / 1000
+        delay = float(settings.get(f"video_delay_{fmt}", settings.get("video_delay", 2.0)))
+        return min(max(delay, 0.0), VIDEO_DELAY_MAX)
 
     def current_fmt():
         label = fmt_var.get()
@@ -1247,7 +1375,7 @@ def main(argv=None):
     delay_saved = delay_for(fmt_saved)
     shared = {
         "video_on": bool(settings.get("video_on", True)),
-        "delay_ms": int(delay_saved * 1000),
+        "delay_ms": round(delay_saved * 1000),
         "format": fmt_saved,
     }
 
@@ -1291,8 +1419,14 @@ def main(argv=None):
         return current_fmt().upper()
 
     def api_state():
+        job = streamer.calibration
+        calibration = job.snapshot() if job is not None else {"status": "idle"}
+        if calibration["status"] == "measured":
+            calibration = {"status": "running"}
         return {
             "app": "SonosStream",
+            "calibration": calibration,
+            "can_calibrate": bool(state["playing"] and streamer.fmt.get("loopback")),
             "playing": state["playing"],
             "video_delay_enabled": shared["video_on"],
             "video_delay_ms": shared["delay_ms"],
@@ -1302,12 +1436,45 @@ def main(argv=None):
         value = min(max(float(value), 0.0), VIDEO_DELAY_MAX)
         return round(round(value / 0.05) * 0.05, 2)
 
-    def apply_delay(value):
-        value = snap_delay(value)
-        shared["delay_ms"] = int(value * 1000)
+    def show_delay(value):
+        delay_var.set(value)
+        shared["delay_ms"] = round(value * 1000)
         delay_label.config(text=f"{value:.2f} s")
-        settings[f"video_delay_{shared['format']}"] = value
+
+    def apply_delay(value):
+        if state["playing"] and streamer.calibration is not None:
+            streamer.calibration.cancel("Calibration replaced by a manual delay adjustment.")
+        value = snap_delay(value)
+        shared["delay_ms"] = round(value * 1000)
+        delay_label.config(text=f"{value:.2f} s")
+        fmt = shared["format"]
+        delays = delays_for_room()
+        if fmt in delays:
+            delays[fmt] = shared["delay_ms"]
+        else:
+            settings[f"video_delay_{fmt}"] = value
         save_settings(settings)
+
+    def apply_calibration():
+        job = streamer.calibration
+        if job is None:
+            return
+        result = job.snapshot()
+        if result["status"] != "measured":
+            return
+        if not job.apply:
+            job.mark_applied()
+            return
+        delay_ms = result["delay_ms"]
+        delays = delays_for_room()
+        delays[shared["format"]] = delay_ms
+        room_delays[active_room()] = delays
+        show_delay(delay_ms / 1000)
+        if not video_on_var.get():
+            video_on_var.set(True)
+        else:
+            save_settings(settings)
+        job.mark_applied()
 
     def on_delay_scale(*_):
         apply_delay(delay_var.get())
@@ -1332,10 +1499,7 @@ def main(argv=None):
         shared["format"] = fmt
         settings["format"] = fmt
         save_settings(settings)
-        value = snap_delay(delay_for(fmt))
-        delay_var.set(value)
-        shared["delay_ms"] = int(value * 1000)
-        delay_label.config(text=f"{value:.2f} s")
+        show_delay(delay_for(fmt))
 
     def on_fmt_change(*_):
         fmt = current_fmt()
@@ -1379,6 +1543,8 @@ def main(argv=None):
         if not state["playing"]:
             return
         session = streamer.stop_event
+        if streamer.calibration is not None:
+            streamer.calibration.cancel("Calibration interrupted by a playback reset. Try again.")
         resync_btn.state(["disabled"])
         fmt_box.state(["disabled"])
         reason = "format-switch" if fmt else "manual"
@@ -1434,7 +1600,9 @@ def main(argv=None):
 
     # --- Sonos discovery
     def discover():
+        state["discovering"] = True
         refresh_btn.state(["disabled"])
+        play_btn.state(["disabled"])
         set_status("Searching for Sonos speakers…")
 
         def work():
@@ -1448,7 +1616,9 @@ def main(argv=None):
         threading.Thread(target=work, daemon=True).start()
 
     def discovered(found, err):
+        state["discovering"] = False
         refresh_btn.state(["!disabled"])
+        play_btn.state(["!disabled"])
         state["speakers"] = found
         names = [n for n, _ in found]
         speaker_box["values"] = names
@@ -1468,6 +1638,7 @@ def main(argv=None):
         return None
 
     def on_speaker_change(*_):
+        show_delay(delay_for(shared["format"]))
         ip = current_speaker_ip()
         if not ip:
             return
@@ -1518,12 +1689,15 @@ def main(argv=None):
             start_playback()
 
     def start_playback():
+        if state["discovering"]:
+            return
         ip = current_speaker_ip()
         idx = source_box.current()
         if not ip or idx < 0:
             set_status("Select both an audio source and a speaker.")
             return
         source_id, source_label = state["sources"][idx]
+        room = speaker_var.get()
         fmt = current_fmt()
         auto_resync = bool(auto_resync_var.get())
         state["transition"] = "starting"
@@ -1546,13 +1720,14 @@ def main(argv=None):
                 streamer.stop()
                 root.after(0, failed, str(e))
             else:
-                root.after(0, started, source_label)
+                root.after(0, started, source_label, room)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def started(source_label):
+    def started(source_label, room):
         state.update(
             playing=True,
+            room=room,
             transition=None,
             started_at=time.time(),
             last_client=0.0,
@@ -1562,7 +1737,8 @@ def main(argv=None):
         if state["closing"]:
             stop_playback()
             return
-        settings.update(source_label=source_label, speaker=speaker_var.get())
+        settings.update(source_label=source_label, speaker=room)
+        show_delay(delay_for(shared["format"]))
         save_settings(settings)
         play_btn.config(text="Stop")
         play_btn.state(["!disabled"])
@@ -1637,10 +1813,13 @@ def main(argv=None):
             set_status("Sonos is reconnecting to the stream…")
         if streamer.video_server is None:
             ext_var.set("Chrome: video sync unavailable (local ports 8765-8768 are unavailable)")
+        elif streamer.calibration is not None and streamer.calibration.busy:
+            ext_var.set("Calibrating via the Windows microphone...")
         elif streamer.last_api_hit and time.monotonic() - streamer.last_api_hit < 4:
             ext_var.set("Chrome: extension connected")
         else:
             ext_var.set("Chrome: extension not responding (open a tab with video)")
+        apply_calibration()
         root.after(2000, watchdog, session)
 
     def on_close():

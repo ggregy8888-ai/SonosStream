@@ -525,10 +525,12 @@ def test_stop_finishes_after_pending_sonos_resync(monkeypatch):
         if "?r=" in uri:
             started_resync.set()
             assert finish_resync.wait(3.0)
+        coordinator.uri = uri
         commands.append("play")
 
     coordinator = SimpleNamespace(
-        ip_address="127.0.0.1", play_uri=play, stop=lambda: commands.append("stop")
+        ip_address="127.0.0.1", play_uri=play, stop=lambda: commands.append("stop"),
+        get_current_media_info=lambda: {"uri": coordinator.uri},
     )
     monkeypatch.setattr(mod, "sonos_coordinator", lambda ip: coordinator)
     monkeypatch.setattr(mod, "local_ip_towards", lambda ip: "127.0.0.1")
@@ -564,6 +566,10 @@ def test_stop_finishes_after_pending_sonos_resync(monkeypatch):
 
         streamer.start("dummy", speaker_ip="127.0.0.1", auto_resync=False)
         assert streamer.resync(session=old_session) is False
+        assert commands == ["play", "play", "stop", "play"]
+        coordinator.uri = "x-rincon-queue:RINCON_TEST#0"
+        assert streamer.resync(reason="auto-pause") is False
+        streamer.stop()
         assert commands == ["play", "play", "stop", "play"]
     finally:
         finish_resync.set()
@@ -632,6 +638,191 @@ def test_wav_cli_centers_unsigned_pcm(tmp_path):
     assert cli_main([str(src), str(dst), "--preset", "none"]) == 0
     _, audio = wavfile.read(dst)
     np.testing.assert_array_equal(audio, [-1.0, 0.0, 127.0 / 128.0])
+
+
+
+def test_wav_cli_rejects_surround_instead_of_discarding_the_center(tmp_path):
+    from analog_presets import main
+    from scipy.io import wavfile
+
+    source = tmp_path / "surround.wav"
+    destination = tmp_path / "output.wav"
+    surround = np.zeros((480, 6), dtype=np.int16)
+    surround[:, 2] = 1000
+    wavfile.write(source, 48000, surround)
+    with pytest.raises(SystemExit):
+        main([str(source), str(destination), "--preset", "vinyl_new"])
+    assert not destination.exists()
+
+
+def test_loopback_gap_silence_follows_the_audio_clock(monkeypatch):
+    from queue import Empty
+    from threading import Event
+    from types import SimpleNamespace
+
+    mod = _load_sonos_stream_module()
+    rate = 48000
+    elapsed = 0.0
+    start = None
+    samples = 0
+    stop = Event()
+
+    def get_block(timeout):
+        nonlocal start, elapsed
+        if start is None:
+            elapsed += timeout
+            start = elapsed
+            raise Empty
+        # Simulate Windows waking a few ms late after waiting on an empty queue.
+        if timeout:
+            elapsed += timeout + 0.007
+        if elapsed - start > 10:
+            stop.set()
+        raise Empty
+
+    class Output:
+        def __init__(self, broadcaster, rate):
+            pass
+
+        def write(self, block):
+            nonlocal samples
+            samples += len(block)
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(mod.OUTPUTS, "wav", Output)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: elapsed, monotonic=lambda: elapsed))
+    mod._encode_loop(SimpleNamespace(get=get_block), mod.Broadcaster(), stop, fmt={"rate": rate})
+    assert abs(samples - round((elapsed - start) * rate)) < 2 * mod.BLOCK_FRAMES
+
+
+def test_calibration_rejects_uncertain_or_out_of_range_delay():
+    from latency_calibration import estimate_delay, probe_tones
+
+    rate = 16000
+    sent = [0.5, 6.5, 12.5]
+    tones = probe_tones(rate)
+
+    def simulate(delays):
+        rng = np.random.default_rng(42)
+        audio = rng.normal(0.0, 0.002, rate * 19).astype(np.float32)
+        for t, delay, tone in zip(sent, delays, tones):
+            if delay is not None:
+                start = round((t + delay) * rate)
+                if start + len(tone) <= len(audio):
+                    audio[start:start + len(tone)] += 0.04 * tone
+        return audio
+
+    assert abs(estimate_delay(simulate([1.24, None, 1.26]), rate, sent, 5) - 1250) < 3
+    with pytest.raises(RuntimeError):
+        estimate_delay(simulate([None, 1.25, None]), rate, sent, 5)
+    with pytest.raises(RuntimeError):
+        estimate_delay(simulate([1.0, 2.0, 3.0]), rate, sent, 5)
+    with pytest.raises(RuntimeError):
+        estimate_delay(simulate([5.2, 5.2, 5.2]), rate, sent, 5)
+    for late_delay in (6.0, 6.8, 7.0, 12.1):
+        with pytest.raises(RuntimeError):
+            estimate_delay(simulate([late_delay] * 3), rate, sent, 5)
+    # Clean recordings must also reject the small cross-correlation between chirps.
+    clean = np.zeros(19 * rate, dtype=np.float32)
+    for t, tone in zip(sent[:2], tones):
+        start = round((t + 7.0) * rate)
+        clean[start:start + len(tone)] = tone
+    with pytest.raises(RuntimeError):
+        estimate_delay(clean, rate, sent, 5)
+
+
+def test_calibration_recovers_a_synthetic_sonos_return(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    import latency_calibration as lc
+
+    rate = 16000
+    cursor = 0
+    heard = np.zeros(20 * rate, dtype=np.float32)
+    latency = round(1.24 * rate)
+    calibration = lc.LatencyCalibration(rate, Event(), 5)
+    closed = Event()
+
+    class Recorder:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            closed.set()
+
+        def record(self, numframes):
+            nonlocal cursor
+            block = np.zeros((numframes, 2), dtype=np.float32)
+            mixed = calibration.mix(block)
+            assert not block.any()
+            heard[cursor + latency:cursor + latency + numframes] = mixed[:, 0]
+            samples = heard[cursor:cursor + numframes].copy()
+            cursor += numframes
+            return samples[:, None]
+
+    monkeypatch.setattr(lc, "time", SimpleNamespace(perf_counter=lambda: cursor / rate))
+    mic = SimpleNamespace(recorder=lambda **options: Recorder())
+    calibration.record(mic, rate)
+    result = calibration.snapshot()
+    assert closed.is_set()
+    assert result["status"] == "measured"
+    assert abs(result["delay_ms"] - 1240) < 3
+    calibration.mark_applied()
+    assert calibration.snapshot()["status"] == "done"
+
+
+def test_video_api_requires_an_explicit_calibration_post(monkeypatch):
+    import http.client
+
+    mod = _load_sonos_stream_module()
+    monkeypatch.setattr(mod, "VIDEO_API_PORTS", (0,))
+    requests = []
+    server = mod.start_video_api(
+        lambda: {"app": "SonosStream"}, lambda *, apply: requests.append(apply)
+    )
+
+    def send(method, headers=None, path="/api/calibrate"):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=2.0)
+        try:
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+
+    try:
+        assert send("GET") == 404
+        assert send("OPTIONS") == 501
+        assert send("POST") == 403
+        assert send("POST", {"X-Sonos-Calibration": "1", "Origin": "https://example.test"}) == 403
+        assert send("POST", {"X-Sonos-Calibration": "1", "Host": "example.test"}) == 400
+        assert requests == []
+        assert send("POST", {"X-Sonos-Calibration": "1", "Origin": "chrome-extension://example"}) == 202
+        assert send("POST", {"X-Sonos-Calibration": "1"}, "/api/calibrate?apply=0") == 202
+        assert requests == [True, False]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_calibration_stop_prevents_additional_tones(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    import latency_calibration as lc
+
+    monkeypatch.setattr(lc, "time", SimpleNamespace(perf_counter=lambda: 10.0))
+    stop = Event()
+    calibration = lc.LatencyCalibration(16000, stop, 5)
+    calibration._next_probe = 0.0
+    audio = np.zeros((1024, 2), dtype=np.float32)
+    assert np.any(calibration.mix(audio))
+    stop.set()
+    assert calibration.mix(audio) is audio
+    calibration.cancel("Playback stopped.")
+    assert calibration.snapshot() == {"status": "error", "message": "Playback stopped."}
 
 
 def test_no_cyrillic_in_project_files():

@@ -43,7 +43,8 @@ STREAM FORMATS & LATENCY CONTROL
   reopens the stream during a >1.5 s pause and snaps latency back to minimum.
 - "Reset Latency" button: manual instant buffer flush without changing format.
 - Measure actual acoustic latency: run measure_latency.bat while playing with
-  other audio paused and a microphone near your Sonos speaker.
+  other audio paused and a microphone near your Sonos speaker. The utility
+  logs the result without changing Chrome's saved delay.
 
 ANALOG MEDIA EMULATION (Vinyl & Cassette Presets)
 Switchable live in the GUI or at launch via CLI (--preset, --seed):

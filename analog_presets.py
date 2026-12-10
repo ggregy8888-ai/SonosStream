@@ -286,7 +286,9 @@ def _ensure_stereo(audio: np.ndarray) -> tuple[np.ndarray, bool]:
     if arr.ndim == 2:
         if arr.shape[1] == 1:
             return np.repeat(arr, 2, axis=1), False
-        return arr[:, :2].copy(), False
+        if arr.shape[1] == 2:
+            return arr.copy(), False
+        raise ValueError(f"Analog processing requires mono or stereo audio, got {arr.shape[1]} channels")
     raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
 
 
@@ -881,7 +883,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sr, raw = wavfile.read(args.input)
     audio_f32, _ = _wav_to_float32(raw)
-    processed = apply_analog_preset(audio_f32, sr, preset=args.preset, seed=args.seed)
+    try:
+        processed = apply_analog_preset(audio_f32, sr, preset=args.preset, seed=args.seed)
+    except ValueError as exc:
+        parser.error(str(exc))
     wavfile.write(args.output, sr, np.clip(processed, -1.0, 1.0))
     return 0
 

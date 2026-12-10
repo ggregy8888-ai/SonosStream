@@ -25,7 +25,7 @@ Windows has no native "play system audio to Sonos" output. Existing workarounds 
 | `analog_artifacts.py` | Sample-free, seed-deterministic procedural noise & defect generators: Paul Kellet pink noise, 1–12 kHz tape hiss, Poisson-timed vinyl dust and pops with shaped stylus pulses, a 33⅓ RPM cyclic scratch, 15% crossfeed on defects, and tape contact-loss effects. |
 | `chrome-extension/` | Manifest V3 extension (`manifest.json`, `background.js`, `content.js`) that polls `http://127.0.0.1:8765..8768/api/state` and delays `<video>` frames on a canvas overlay for accurate lip-sync. |
 | `install.bat` | One-click Windows installer (installs Python 3.12 via `winget` if missing, installs `requirements.txt`, creates a Desktop shortcut). |
-| `measure_latency.py` / `measure_latency.bat` | Acoustic end-to-end latency profiler (plays log-chirp probes, records speaker output via mic, computes median latency via cross-correlation). |
+| `measure_latency.py` / `measure_latency.bat` | Command-line acoustic latency measurement through the running desktop app. Writes the result to a log without changing the saved Chrome delay. |
 | `check_rates.py` | Read-only WASAPI loopback diagnostic showing each output device's native mix sample rate (`44100` / `48000 Hz`). |
 | `tests/test_analog_presets.py` | Comprehensive `pytest` suite (DSP accuracy, anti-aliasing, spectral curves, streaming continuity, drift limiter, resync, and CLI). |
 
@@ -42,10 +42,14 @@ The audio server listens on the network interface used to reach Sonos and accept
 
 ### 2. Browser Video Lip-Sync (Chrome Extension)
 - `content.js` hooks `video.requestVideoFrameCallback()` and captures frames at native 30/60 fps via `createImageBitmap` into a timestamped buffer. It lowers frame resolution as needed and bounds the estimated RGBA size of buffered frames and pending captures.
-- Frames are rendered onto an aligned `<canvas>` overlay delayed by `video_delay_ms` (saved separately per format: WAV, FLAC, MP3).
+- The extension draws delayed frames on a canvas and releases its buffer in hidden tabs. In each visible page frame, the pixel buffer is capped at 128 MiB. Longer delays and higher frame rates can reduce the buffered resolution.
 - Audio remains untouched in Windows; as soon as you click **Stop**, the overlay detaches and normal playback resumes. *(Note: DRM-protected streams block canvas capture at the browser level.)*
 
 The extension uses a separate loopback-only API on ports 8765 through 8768. If all four ports are unavailable, audio can still play and the app reports that video sync is unavailable.
+
+With a **System audio** source playing on Sonos, open the Chrome extension and select **Measure delay**. Pause other audio and place the Windows default microphone near the Sonos speaker. The desktop app sends three short tones through the active Sonos audio stream and measures their arrival over about 20 seconds. The measurement starts at the app's audio encoder, so Windows capture and microphone buffering can leave a small offset. The microphone closes after the measurement and the recording stays in memory.
+
+A successful calibration enables Chrome video sync and saves the measured delay for the chosen Sonos room and WAV, FLAC or MP3 format. The existing delay stays in effect if the tones are hard to hear, the measurement is inconsistent or the delay exceeds the 5-second video buffer. The popup shows the outcome even if you close and reopen it during measurement. Run `measure_latency.bat` to measure and log the delay without changing the Chrome setting.
 
 ### 3. Procedural Vinyl & Cassette Emulation (`float64` DSP, Zero WAV Samples)
 
