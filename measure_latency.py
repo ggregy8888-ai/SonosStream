@@ -13,7 +13,6 @@ import time
 import warnings
 
 import numpy as np
-import soundcard as sc
 
 warnings.filterwarnings("ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +32,8 @@ def sweep():
 
 def find_source_speaker():
     """Return the playback device corresponding to Sonos Stream's selected source, or the default speaker."""
+    import soundcard as sc
+
     label = ""
     try:
         path = os.path.join(os.environ.get("APPDATA", ""), "SonosStream", "settings.json")
@@ -63,7 +64,11 @@ def detect(mic, template, expected_times):
             continue
         seg = corr[a:b]
         thr = max(seg.max() * 0.5, noise * 8)
-        idx = int(np.argmax(seg > thr))
+        above_threshold = seg > thr
+        if not above_threshold.any():
+            results.append((None, 0.0))
+            continue
+        idx = int(np.argmax(above_threshold))
         # refine: peak inside the 20 ms window following threshold crossing
         win = seg[idx: idx + int(0.02 * RATE)]
         idx += int(np.argmax(win))
@@ -73,6 +78,8 @@ def detect(mic, template, expected_times):
 
 
 def main():
+    import soundcard as sc
+
     tmpl = sweep()
     out = np.zeros((int(RATE * (BEEP_AT[-1] + 1.0)), 2), dtype=np.float32)
     for t0 in BEEP_AT:

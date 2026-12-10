@@ -103,13 +103,13 @@ def generate_tape_hiss(
 
 
 def _stylus_pulse(t: np.ndarray, tau: float) -> np.ndarray:
-    """Smooth, non-ringing bipolar stylus velocity pulse with exact zero DC integral."""
+    """Bipolar stylus-inspired pulse with a zero integral in continuous time."""
     u = t / float(tau)
     return u * (1.0 - 0.5 * u) * np.exp(-u)
 
 
 def _build_vinyl_kernels(sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
-    """Build non-ringing bipolar stylus click (h_sharp) and warm RIAA pop body (h_body) kernels."""
+    """Build bipolar stylus-inspired click and low-mid pop kernels."""
     len_sharp = max(12, int(np.ceil(0.006 * sample_rate)))
     t_sharp = np.arange(len_sharp, dtype=np.float64) / float(sample_rate)
     h_sharp = 0.65 * _stylus_pulse(t_sharp, 0.00019) + 0.35 * _stylus_pulse(t_sharp, 0.00048)
@@ -298,7 +298,7 @@ def apply_cassette_dropouts(
     wear: float = 0.15,
     seed: int | np.random.Generator = 42,
 ) -> np.ndarray:
-    """Apply Wallace spacing loss dropouts (12 ms attack, 55 ms release, up to -6 dB + 1.5 kHz LPF)."""
+    """Approximate tape contact loss with a short gain dip and a 1.5 kHz low-pass blend."""
     x, was_1d = _ensure_2d(audio)
     if wear <= 0.0 or x.shape[0] == 0:
         out = x.copy()
@@ -516,7 +516,7 @@ class StreamingVinylCrackle:
 
 
 class StreamingCassetteDropouts:
-    """Stateful block-by-block Wallace spacing loss dropout processor."""
+    """Stateful block processor for the tape contact-loss approximation."""
 
     def __init__(self, sample_rate: int, wear: float, rng: np.random.Generator, channels: int = 2):
         self.sample_rate = int(sample_rate)

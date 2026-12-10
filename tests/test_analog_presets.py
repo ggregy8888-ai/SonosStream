@@ -409,11 +409,10 @@ def test_broadcaster_overflow_keeps_tuples_and_flush_bumps_gen():
     b.remove(q)
 
 
-def test_audio_streamer_resync_and_drift_limiter(monkeypatch):
+def test_audio_streamer_resync_and_drift_limiter():
     import http.client
 
     mod = _load_sonos_stream_module()
-    monkeypatch.setattr(mod, "PORT_CANDIDATES", [0])
 
     def burst_capture(source_id, pcm_q, stop):
         # Push a fast 200ms burst of silence + tone at startup, then pace normally
@@ -462,6 +461,177 @@ def test_audio_streamer_resync_and_drift_limiter(monkeypatch):
         assert hdr3 == b"fLaC"
     finally:
         streamer.stop()
+
+
+
+def test_video_api_is_separate_and_audio_survives_occupied_ports(monkeypatch):
+    import http.client
+    import json
+    import threading
+
+    mod = _load_sonos_stream_module()
+    state = {"app": "SonosStream", "playing": True}
+    occupied = mod.SonosHTTPServer(("127.0.0.1", 0), mod.VideoStateHandler)
+    monkeypatch.setattr(mod, "VIDEO_API_PORTS", (occupied.server_port, 0))
+
+    def request(server, method, path):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=2.0)
+        try:
+            conn.request(method, path)
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    api = audio = None
+    stop = threading.Event()
+    try:
+        api = mod.start_video_api(lambda: state)
+        assert api.server_address[0] == "127.0.0.1"
+        assert api.server_port != occupied.server_port
+        status, body = request(api, "GET", "/api/state")
+        assert status == 200 and json.loads(body) == state
+        assert request(api, "GET", "/stream.wav")[0] == 404
+
+        monkeypatch.setattr(mod, "VIDEO_API_PORTS", (occupied.server_port,))
+        assert mod.start_video_api(lambda: state) is None
+        audio = mod.start_http_server(mod.Broadcaster(), stop)
+        assert audio.server_port != occupied.server_port
+        assert request(audio, "HEAD", "/stream.wav")[0] == 200
+        assert request(audio, "GET", "/api/state")[0] == 404
+        audio.allowed_clients = frozenset()
+        assert request(audio, "HEAD", "/stream.wav")[0] == 403
+        assert request(audio, "GET", "/stream.wav")[0] == 403
+    finally:
+        stop.set()
+        for server in (api, audio):
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+        occupied.server_close()
+
+
+def test_stop_finishes_after_pending_sonos_resync(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    mod = _load_sonos_stream_module()
+    started_resync = threading.Event()
+    finish_resync = threading.Event()
+    commands = []
+    errors = []
+
+    def play(uri, **kwargs):
+        if "?r=" in uri:
+            started_resync.set()
+            assert finish_resync.wait(3.0)
+        commands.append("play")
+
+    coordinator = SimpleNamespace(
+        ip_address="127.0.0.1", play_uri=play, stop=lambda: commands.append("stop")
+    )
+    monkeypatch.setattr(mod, "sonos_coordinator", lambda ip: coordinator)
+    monkeypatch.setattr(mod, "local_ip_towards", lambda ip: "127.0.0.1")
+    def capture(source_id, pcm_q, stop):
+        pcm_q.put(np.zeros((1024, 2), dtype=np.float32))
+        stop.wait()
+
+    streamer = mod.AudioStreamer(capture_fn=capture)
+    resync = stop_worker = None
+
+    def reset():
+        try:
+            streamer.resync()
+        except Exception as e:
+            errors.append(e)
+
+    try:
+        streamer.start("dummy", speaker_ip="127.0.0.1", auto_resync=False)
+        old_session = streamer.stop_event
+        resync = threading.Thread(target=reset, daemon=True)
+        resync.start()
+        assert started_resync.wait(2.0)
+        stop_worker = threading.Thread(target=streamer.stop, daemon=True)
+        stop_worker.start()
+        assert old_session.wait(1.0)
+        assert commands == ["play"]
+        finish_resync.set()
+        resync.join(2.0)
+        stop_worker.join(2.0)
+        assert not resync.is_alive() and not stop_worker.is_alive()
+        assert not errors
+        assert commands == ["play", "play", "stop"]
+
+        streamer.start("dummy", speaker_ip="127.0.0.1", auto_resync=False)
+        assert streamer.resync(session=old_session) is False
+        assert commands == ["play", "play", "stop", "play"]
+    finally:
+        finish_resync.set()
+        streamer.stop()
+
+
+def test_capture_stops_with_a_full_pcm_queue(monkeypatch):
+    import queue
+    import threading
+    from types import SimpleNamespace
+
+    mod = _load_sonos_stream_module()
+    recorded = threading.Event()
+    released = threading.Event()
+    stop = threading.Event()
+    pcm = queue.Queue(maxsize=1)
+    pcm.put(np.zeros((1024, 2), dtype=np.float32))
+
+    class Recorder:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            released.set()
+
+        def record(self, numframes):
+            recorded.set()
+            return np.zeros((numframes, 2), dtype=np.float32)
+
+    mic = SimpleNamespace(channels=2, recorder=lambda **opts: Recorder())
+    monkeypatch.setitem(sys.modules, "soundcard", SimpleNamespace(get_microphone=lambda *a, **k: mic))
+    monkeypatch.setattr(mod, "device_rate", lambda device: 48000)
+
+    worker = threading.Thread(target=mod.capture_soundcard, args=("dummy", pcm, stop), daemon=True)
+    worker.start()
+    try:
+        assert recorded.wait(1.0)
+        stop.set()
+        assert released.wait(1.0)
+        assert pcm.full()
+    finally:
+        stop.set()
+        pcm.get_nowait()
+        worker.join(1.0)
+
+
+def test_latency_detection_rejects_silence():
+    from measure_latency import RATE, detect, sweep
+
+    template = sweep()
+    samples = np.zeros(2 * RATE, dtype=np.float32)
+    assert detect(samples, template, [0.5]) == [(None, 0.0)]
+
+    offset = int(0.9 * RATE)
+    samples[offset:offset + len(template)] = template
+    [(delay, _)] = detect(samples, template, [0.5])
+    assert abs(delay - 0.4) < 1 / RATE
+
+
+def test_wav_cli_centers_unsigned_pcm(tmp_path):
+    from scipy.io import wavfile
+
+    src = tmp_path / "input.wav"
+    dst = tmp_path / "output.wav"
+    wavfile.write(src, 48000, np.array([0, 128, 255], dtype=np.uint8))
+    assert cli_main([str(src), str(dst), "--preset", "none"]) == 0
+    _, audio = wavfile.read(dst)
+    np.testing.assert_array_equal(audio, [-1.0, 0.0, 127.0 / 128.0])
 
 
 def test_no_cyrillic_in_project_files():

@@ -21,7 +21,9 @@ QUICK INSTALLATION (One-Time)
      scipy, lameenc, soundfile) and creates a "Sonos Stream" Desktop shortcut.
 3. Optional manual install:
    py -3 -m pip install -r requirements.txt
-   pyw sonos_stream.pyw
+   py -3 sonos_stream.pyw
+
+   If the launcher cannot find the interpreter, use python in place of py -3.
 
 LAUNCH & BASIC USAGE
 1. Open "Sonos Stream" from your Desktop shortcut (or run sonos_stream.pyw).
@@ -45,13 +47,18 @@ STREAM FORMATS & LATENCY CONTROL
 
 ANALOG MEDIA EMULATION (Vinyl & Cassette Presets)
 Switchable live in the GUI or at launch via CLI (--preset, --seed):
-- none: Off (Clean / Bypass)
-- vinyl_new: Vinyl: Mint 180g LP
-- vinyl_classic: Vinyl: Classic '80s Used LP
-- vinyl_old: Vinyl: Worn & Warped Vintage LP (with 33 1/3 RPM scratch & inner-groove HF sat)
-- cassette_type2: Cassette: Chrome CrO2 (Hi-Fi Deck)
-- cassette_type1: Cassette: Ferric Type I (Classic)
-- cassette_lofi: Cassette: Lo-Fi (Worn Walkman Tape)
+- none: Off (No analog emulation)
+- vinyl_new: Vinyl: Mint LP
+- vinyl_classic: Vinyl: Classic (Lightly Used LP)
+- vinyl_old: Vinyl: Worn & Warped LP
+- cassette_type2: Cassette: Fresh Type II
+- cassette_type1: Cassette: Lightly Worn Type I
+- cassette_lofi: Cassette: Worn Lo-Fi Tape
+
+Off bypasses analog effects. Live playback still limits loud peaks.
+Cassette types describe the tape. The wear profiles combine hiss, pitch
+variation and dropouts at playback. See ANALOG_MODEL.md for the physical
+models and the calculated bass-filter response.
 
 CLI examples:
   py -3 sonos_stream.pyw --format wav --preset vinyl_classic --seed 42

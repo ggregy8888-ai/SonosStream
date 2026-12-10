@@ -22,7 +22,7 @@ Windows has no native "play system audio to Sonos" output. Existing workarounds 
 | :--- | :--- |
 | `sonos_stream.pyw` | Main Tkinter desktop app, WASAPI loopback capture, drift-controlled HTTP streamer (`WAV` / `FLAC` / `MP3`), SoCo Sonos discovery & playback control, and CLI flags (`--format`, `--preset`, `--seed`). |
 | `analog_presets.py` | Procedural `float64` DSP engine (`float32` output): 4× oversampled saturation, SOS Butterworth/biquad EQ, Catmull-Rom cubic wow/flutter/azimuth drift, RMS matching, `apply_analog_preset()`, `AnalogPresetStreamProcessor`, and offline WAV CLI. |
-| `analog_artifacts.py` | Sample-free, seed-deterministic procedural noise & defect generators: Paul Kellet pink noise, 1–12 kHz tape hiss, Poisson/Pareto vinyl dust & pops with cantilever resonance, 33⅓ RPM cyclic scratch, 15% crosstalk, and Wallace-law cassette dropouts. |
+| `analog_artifacts.py` | Sample-free, seed-deterministic procedural noise & defect generators: Paul Kellet pink noise, 1–12 kHz tape hiss, Poisson-timed vinyl dust and pops with shaped stylus pulses, a 33⅓ RPM cyclic scratch, 15% crossfeed on defects, and tape contact-loss effects. |
 | `chrome-extension/` | Manifest V3 extension (`manifest.json`, `background.js`, `content.js`) that polls `http://127.0.0.1:8765..8768/api/state` and delays `<video>` frames on a canvas overlay for accurate lip-sync. |
 | `install.bat` | One-click Windows installer (installs Python 3.12 via `winget` if missing, installs `requirements.txt`, creates a Desktop shortcut). |
 | `measure_latency.py` / `measure_latency.bat` | Acoustic end-to-end latency profiler (plays log-chirp probes, records speaker output via mic, computes median latency via cross-correlation). |
@@ -38,30 +38,45 @@ Windows has no native "play system audio to Sonos" output. Existing workarounds 
 - Streams **uncompressed 16-bit WAV** by default (typically **~0.75–1.5 s** total delay on solid Wi-Fi), with live switching to **24-bit FLAC** (with subtle `±8 LSB` TPDF dither so Sonos never stalls on digital silence) or **320 kbps MP3**.
 - Enforces `TCP_NODELAY`, an `8 KB` socket send buffer (`SO_SNDBUF`), a `25 ms` silence timeout, a **clock-lead drift limiter** (drops surplus frames cleanly with a 64-frame crossfade if capture bursts run ahead of real time), and **silent auto-resync during >1.5 s pauses** to eliminate long-term clock drift.
 
+The audio server listens on the network interface used to reach Sonos and accepts audio requests from the selected speaker and its group coordinator.
+
 ### 2. Browser Video Lip-Sync (Chrome Extension)
-- `content.js` hooks `video.requestVideoFrameCallback()` and captures frames at native 30/60 fps via `createImageBitmap` into a timestamped memory-budgeted ring buffer.
+- `content.js` hooks `video.requestVideoFrameCallback()` and captures frames at native 30/60 fps via `createImageBitmap` into a timestamped buffer. It lowers frame resolution as needed and bounds the estimated RGBA size of buffered frames and pending captures.
 - Frames are rendered onto an aligned `<canvas>` overlay delayed by `video_delay_ms` (saved separately per format: WAV, FLAC, MP3).
 - Audio remains untouched in Windows; as soon as you click **Stop**, the overlay detaches and normal playback resumes. *(Note: DRM-protected streams block canvas capture at the browser level.)*
 
+The extension uses a separate loopback-only API on ports 8765 through 8768. If all four ports are unavailable, audio can still play and the app reports that video sync is unavailable.
+
 ### 3. Procedural Vinyl & Cassette Emulation (`float64` DSP, Zero WAV Samples)
-Every artifact is synthesized mathematically and deterministically from `--seed`:
-- **4× Oversampled Saturation (`resample_poly`):** Asymmetric tube/vinyl waveshaping (`tanh(drive * (x + bias)) - tanh(drive * bias)` + 1st-order `5 Hz` DC-blocker, plus `>4 kHz` inner-groove saturation on `vinyl_old`), and symmetric tape saturation with HF pre-emphasis (`+2..+4 dB`), 3rd-harmonic transient punch, and inverse HF de-emphasis.
+
+The presets describe playback condition. **Vinyl Mint** represents a clean new record. **Vinyl Classic** represents a well-kept older record with light wear. **Vinyl Worn & Warped** adds heavier wear, stronger pitch drift, and a recurring scratch.
+
+The cassette presets combine tape character with a degree of wear. **Fresh Type II** is the cleanest profile. **Lightly Worn Type I** adds hiss and occasional dropouts. **Worn Lo-Fi** adds stronger filtering, drift, and dropouts. Type I and Type II describe tape types. The dropout settings control how often and how deeply playback dips.
+
+**Off** bypasses analog effects. Live streaming still applies peak protection above approximately -1 dBFS.
+
+See [How the analog presets relate to the physical media](ANALOG_MODEL.md) for the calculated filter responses, differences between vinyl, cassette and CD, and the limits of the emulation.
+
+The artifact generators use the `--seed` value.
+- **4× Oversampled Saturation (`resample_poly`):** Asymmetric tube/vinyl waveshaping (`tanh(drive * (x + bias)) - tanh(drive * bias)` + 1st-order `5 Hz` DC-blocker, plus `>4 kHz` inner-groove saturation on `vinyl_old`), and symmetric tape saturation with HF pre-emphasis (`+2..+4 dB`), odd-harmonic coloration, and inverse HF de-emphasis.
 - **RMS Auto-Compensation:** Matches post-saturation RMS to pre-saturation RMS (capped at `+6 dB`) before the `-1 dBFS` soft-knee peak limiter so presets never slam the output stage.
-- **SOS IIR Filtering:** All sub-HPFs, elliptical Side-channel bass monoing (`120–180 Hz`), tape head-bump peaking EQ (`55–95 Hz`), and high-cut LPFs use `scipy.signal.butter(..., output="sos")` / RBJ biquads and `sosfilt`.
+- **SOS IIR Filtering:** All sub-HPFs, elliptical EQ that narrows stereo bass (`120–180 Hz`), tape head-bump peaking EQ (`55–95 Hz`), and high-cut LPFs use `scipy.signal.butter(..., output="sos")` / RBJ biquads and `sosfilt`.
 - **Organic Wow, Flutter & Azimuth Drift:** Fractional delay line using 4-point Catmull-Rom cubic interpolation modulated by periodic LFOs (`0.555 Hz` for 33⅓ RPM vinyl; `1.25 Hz` + `6.0–8.5 Hz` flutter for cassette) plus LPF random motor drift and `0.25 Hz` L/R azimuth skew (`0.05–0.22 ms`).
 - **Procedural Artifacts:**
-  - *Vinyl clicks & pops:* Discrete single-groove Poisson events convolved (`fftconvolve`) against smooth, non-ringing bipolar stylus velocity & RIAA phono low-mid pulses, per-click body variation, `15%` L/R cartridge crosstalk, Campbell-theorem analytical RMS scaling, and an optional `1.800 s` (`±12` samples jitter) panned 33⅓ RPM scratch.
-  - *Cassette dropouts:* Wallace spacing-loss Poisson events with asymmetric raised-cosine envelopes (`12 ms` attack / `55 ms` release), up to `-6 dB` broadband dip, `1.5 kHz` LPF HF loss, and `±8 ms` L/R stereo skew.
+  - *Vinyl clicks & pops:* Discrete single-groove Poisson events convolved (`fftconvolve`) against smooth, non-ringing bipolar stylus-inspired clicks and phono-inspired low-mid pulses, per-click body variation, `15%` L/R cartridge crosstalk, Campbell-theorem analytical RMS scaling, and an optional `1.800 s` (`±12` samples jitter) panned 33⅓ RPM scratch.
+  - *Cassette dropouts:* Poisson-timed contact-loss approximations with raised-cosine envelopes (`12 ms` attack / `55 ms` release), a depth-dependent gain dip, a `1.5 kHz` low-pass blend, and `±8 ms` L/R stereo skew.
 
 | Preset | Media | HPF | LPF / Shelf | Sat Drive | Wow / Flutter / Azimuth | Noise / Artifacts |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `none` | Bypass | — | — | — | — | — |
-| `vinyl_new` | Mint 180g LP | `22 Hz` | `17.5 kHz` | `1.25` / bias `0.03` | `0.08%` | Pink `-68 dBFS`, Clicks `-59 dBFS` |
-| `vinyl_classic` | '80s Used LP | `28 Hz` | `14.5 kHz`, `-1.5 dB @ 9 kHz` | `1.75` / bias `0.06` | `0.18%` | Pink `-60 dBFS`, Clicks `-50.5 dBFS` |
-| `vinyl_old` | Worn Vintage LP | `45 Hz` | `11.0 kHz`, `-2.5 dB @ 6 kHz` | `2.30` / bias `0.10` + `>4 kHz` | `0.38%` | Pink `-52 dBFS`, Clicks `-43.5 dBFS` + cyclic scratch |
-| `cassette_type2` | Chrome CrO₂ | `30 Hz` | `15.5 kHz` (+2 dB @ 55 Hz) | `1.45` / pre `+2 dB @ 4.5 kHz` | `0.10%` / `0.03%` / `0.05 ms` | Hiss `-62 dBFS`, Dropouts `0.0` |
-| `cassette_type1` | Ferric Type I | `40 Hz` | `13.0 kHz` (+3.5 dB @ 65 Hz) | `2.00` / pre `+3 dB @ 4.0 kHz` | `0.24%` / `0.08%` / `0.12 ms` | Hiss `-54 dBFS`, Dropouts `0.15` |
-| `cassette_lofi` | Worn Lo-Fi | `75 Hz` | `8.5 kHz` (+3 dB @ 95 Hz) | `2.70` / pre `+4 dB @ 3.2 kHz` | `0.45%` / `0.16%` / `0.22 ms` | Hiss `-46 dBFS`, Dropouts `0.65` |
+| `none` | Analog emulation off | — | — | — | — | — |
+| `vinyl_new` | Clean new LP | `22 Hz` | `17.5 kHz` | `1.25` / bias `0.03` | `0.08%` | Pink `-68 dBFS`, Clicks `-59 dBFS` |
+| `vinyl_classic` | Well-kept older LP | `28 Hz` | `14.5 kHz`, `-1.5 dB @ 9 kHz` | `1.75` / bias `0.06` | `0.18%` | Pink `-60 dBFS`, Clicks `-50.5 dBFS` |
+| `vinyl_old` | Heavily played, warped LP | `45 Hz` | `11.0 kHz`, `-2.5 dB @ 6 kHz` | `2.30` / bias `0.10` + `>4 kHz` | `0.38%` | Pink `-52 dBFS`, Clicks `-43.5 dBFS` + cyclic scratch |
+| `cassette_type2` | Good-condition Type II tape | `30 Hz` | `15.5 kHz` (+2 dB @ 55 Hz) | `1.45` / pre `+2 dB @ 4.5 kHz` | `0.10%` / `0.03%` / `0.05 ms` | Hiss `-62 dBFS`, Dropouts `0.0` |
+| `cassette_type1` | Lightly worn ferric Type I tape | `40 Hz` | `13.0 kHz` (+3.5 dB @ 65 Hz) | `2.00` / pre `+3 dB @ 4.0 kHz` | `0.24%` / `0.08%` / `0.12 ms` | Hiss `-54 dBFS`, Dropouts `0.15` |
+| `cassette_lofi` | Heavily worn tape | `75 Hz` | `8.5 kHz` (+3 dB @ 95 Hz) | `2.70` / pre `+4 dB @ 3.2 kHz` | `0.45%` / `0.16%` / `0.22 ms` | Hiss `-46 dBFS`, Dropouts `0.65` |
+
+The vinyl presets schedule dust and pop events at nominal rates of 0.77, 2.35, and 5.30 per second, from Mint to Worn. For cassette playback, the model schedules approximately 0, 0.31, and 1.21 dropout events per second, from Fresh Type II to Worn Lo-Fi.
 
 ---
 
@@ -70,7 +85,7 @@ Every artifact is synthesized mathematically and deterministically from `--seed`
 ### Option A: One-Click Windows Setup
 1. Download/extract `SonosStream` to a permanent folder (e.g., `C:\SonosStream`).
 2. Double-click **`install.bat`**.
-   - If Python 3 is not installed, `install.bat` installs Python 3.12 via `winget` — close the window and run `install.bat` once more.
+   - If a working Python 3.10+ interpreter cannot be found, `install.bat` installs Python 3.12 via `winget` — close the window and run `install.bat` once more.
 3. Launch **Sonos Stream** from the Desktop shortcut.
 4. When Windows Firewall prompts on first run, allow Python on **Private networks**.
 
@@ -78,14 +93,18 @@ Every artifact is synthesized mathematically and deterministically from `--seed`
 ```powershell
 cd C:\path\to\SonosStream
 py -3 -m pip install -r requirements.txt
-pyw sonos_stream.pyw
+py -3 sonos_stream.pyw
 ```
+
+If the Python launcher cannot find the interpreter, substitute `python` for `py -3`.
 
 ### Chrome Video Sync Extension (Optional)
 1. Open `chrome://extensions` in Google Chrome (or Edge/Brave).
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select `SonosStream\chrome-extension`.
 4. Open any tab with a `<video>` element while Sonos Stream is playing; the status updates to `Chrome: extension connected`.
+
+After an extension update, reload its card in `chrome://extensions`. The card shows the new version once Chrome has loaded it. Reload any video tabs to pick up the new content script. Increment the manifest version with every extension update.
 
 ---
 
@@ -103,7 +122,8 @@ py -3 analog_presets.py input.wav output.wav --preset cassette_type1 --seed 42
 
 Run the test suite:
 ```powershell
-py -3 -m pytest tests/test_analog_presets.py -v
+py -3 -m pip install pytest
+py -3 -m pytest tests -v
 ```
 
 ---

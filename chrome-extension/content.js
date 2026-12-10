@@ -7,9 +7,10 @@
 
   // Capture EVERY video frame at its native cadence (30/60 fps) and render it
   // exactly delayMs after the browser's scheduled presentation timestamp.
-  const MAX_WIDTH = 1920;          // cap frame buffer resolution at 1080p
-  const MEMORY_BUDGET_MB = 2000;   // frame buffer memory budget
-  const SCALE_STEPS = [1, 0.9, 0.8, 0.75, 0.667, 0.5];  // downscale resolution before dropping fps
+  const MAX_WIDTH = 1920;
+  const MEMORY_BUDGET_BYTES = 2000 * 1024 * 1024;
+  const MAX_PENDING_CAPTURES = 4;
+  const RETENTION_MARGIN_MS = 500;
 
   let enabled = false;
   let delayMs = 2000;
@@ -18,8 +19,11 @@
   let ctx = null;
   let badge = null;
   let badgeTimer = null;
-  let frames = [];             // [{t, bmp}], where t is scheduled display time (performance.now)
-  let lastDrawn = null;
+  const frames = [];           // [{t, bmp, bytes}], ordered by display time
+  let bufferedBytes = 0;
+  let pendingBytes = 0;
+  let pendingCaptures = 0;
+  let lastDrawnTime = -Infinity;
   let frameInterval = 1000 / 30;  // estimated frame duration, refined dynamically from video metadata
   let lastFrameTime = 0;
   let rafId = null;
@@ -92,10 +96,10 @@
     generation++;
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-    for (const f of frames) f.bmp.close();
-    frames = [];
-    lastDrawn = null;
+    discardFrames(frames.length);
+    lastDrawnTime = -Infinity;
     lastFrameTime = 0;
+    frameInterval = 1000 / 30;
     if (canvas) canvas.remove();
     if (badge) badge.remove();
     canvas = ctx = badge = video = null;
@@ -125,17 +129,21 @@
   }
 
   // ---------- frame capture into the ring buffer
-  function pickScale(w, h) {
-    // frames to retain: target delay + 0.5 s safety margin
-    const need = Math.ceil(((delayMs + 500) / frameInterval));
-    const bytes = need * w * h * 4;
-    const budget = MEMORY_BUDGET_MB * 1024 * 1024;
-    let k = Math.min(1, MAX_WIDTH / w);
-    for (const step of SCALE_STEPS) {
-      if (step > k) continue;
-      if (bytes * step * step <= budget) return step;
+  function discardFrames(count) {
+    for (const { bmp, bytes } of frames.splice(0, count)) {
+      bmp.close();
+      bufferedBytes -= bytes;
     }
-    return SCALE_STEPS[SCALE_STEPS.length - 1];
+  }
+
+  function captureSize(w, h) {
+    const slots = Math.ceil((delayMs + RETENTION_MARGIN_MS) / frameInterval)
+      + MAX_PENDING_CAPTURES + 2;
+    const scale = Math.min(1, MAX_WIDTH / w, Math.sqrt(MEMORY_BUDGET_BYTES / (slots * w * h * 4)));
+    return {
+      width: Math.max(1, Math.floor(w * scale)),
+      height: Math.max(1, Math.floor(h * scale)),
+    };
   }
 
   function capture(v, gen, showAt) {
@@ -147,35 +155,48 @@
       if (d > 4 && d < 200) frameInterval = frameInterval * 0.9 + d * 0.1;
     }
     lastFrameTime = showAt;
-    const k = pickScale(w, h);
-    const opts = k === 1 ? undefined : {
-      resizeWidth: Math.round(w * k),
-      resizeHeight: Math.round(h * k),
+    const oldestTime = showAt - delayMs - RETENTION_MARGIN_MS;
+    const keepFrom = frames.findIndex((frame) => frame.t >= oldestTime);
+    discardFrames(keepFrom === -1 ? frames.length : keepFrom);
+    if (pendingCaptures >= MAX_PENDING_CAPTURES) return;
+
+    const { width, height } = captureSize(w, h);
+    const bytes = width * height * 4;
+    if (bufferedBytes + pendingBytes + bytes > MEMORY_BUDGET_BYTES) return;
+
+    pendingCaptures++;
+    pendingBytes += bytes;
+    const opts = width === w && height === h ? {} : {
+      resizeWidth: width,
+      resizeHeight: height,
       resizeQuality: "low",
     };
     createImageBitmap(v, opts)
       .then((bmp) => {
-        if (gen !== generation || !enabled) {
+        if (gen !== generation || !enabled || showAt <= lastDrawnTime) {
           bmp.close();
           return;
         }
-        // keep frames sorted by presentation timestamp
+        // The pending reservation stays charged until finally runs.
+        const actualBytes = bmp.width * bmp.height * 4;
+        if (bufferedBytes + pendingBytes - bytes + actualBytes > MEMORY_BUDGET_BYTES) {
+          bmp.close();
+          return;
+        }
         let i = frames.length;
         while (i > 0 && frames[i - 1].t > showAt) i--;
-        frames.splice(i, 0, { t: showAt, bmp });
-        // safety cap: retain at most delay + 1 s of frames
-        const keep = Math.ceil((delayMs + 1000) / frameInterval) + 10;
-        while (frames.length > keep) {
-          const f = frames.shift();
-          if (f !== lastDrawn) f.bmp.close();
-        }
+        frames.splice(i, 0, { t: showAt, bmp, bytes: actualBytes });
+        bufferedBytes += actualBytes;
       })
       .catch((e) => {
-        // DRM-protected or cross-origin tainted video cannot be drawn; leave video untouched
         if (e && e.name === "SecurityError" && gen === generation) {
           broken.add(v);
           detach();
         }
+      })
+      .finally(() => {
+        pendingCaptures--;
+        pendingBytes -= bytes;
       });
   }
 
@@ -191,22 +212,15 @@
       if (frames[i].t <= target) idx = i;
       else break;
     }
-    if (idx < 0) return; // buffer not filled to delayMs yet — keep previous frame
-    const f = frames[idx];
-    if (f !== lastDrawn) {
-      const bmp = f.bmp;
-      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-      }
-      ctx.drawImage(bmp, 0, 0);
-      if (lastDrawn && lastDrawn !== f) lastDrawn.bmp.close();
-      lastDrawn = f;
+    if (idx < 0) return;
+    const { t, bmp } = frames[idx];
+    if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
     }
-    for (let i = 0; i < idx; i++) {
-      if (frames[i] !== lastDrawn) frames[i].bmp.close();
-    }
-    frames.splice(0, idx);
+    ctx.drawImage(bmp, 0, 0);
+    lastDrawnTime = t;
+    discardFrames(idx + 1);
   }
 
   // ---------- sync with the Sonos Stream desktop app
@@ -218,9 +232,12 @@
       st = null; // extension was reloaded; page recovers automatically on reload
     }
     const on = !!(st && st.playing && st.video_delay_enabled);
-    if (st && typeof st.video_delay_ms === "number" && st.video_delay_ms !== delayMs) {
-      delayMs = st.video_delay_ms;
-      if (enabled) showBadge();
+    if (st && Number.isFinite(st.video_delay_ms)) {
+      const nextDelay = Math.max(0, Math.min(5000, st.video_delay_ms));
+      if (nextDelay !== delayMs) {
+        delayMs = nextDelay;
+        if (enabled) showBadge();
+      }
     }
     if (on !== enabled) {
       enabled = on;

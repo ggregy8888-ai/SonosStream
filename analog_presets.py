@@ -68,14 +68,14 @@ class AnalogPresetConfig:
 PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
     "none": AnalogPresetConfig(
         name="none",
-        label="Off (Clean / Bypass)",
-        description="Unprocessed digital audio without analog emulation",
+        label="Off (No analog emulation)",
+        description="No vinyl or tape effects. Live streaming still limits loud peaks.",
         media_type="none",
     ),
     "vinyl_new": AnalogPresetConfig(
         name="vinyl_new",
-        label="Vinyl: Mint 180g LP",
-        description="Gentle tube warmth, 22 Hz–17.5 kHz, subtle surface noise and rare soft clicks",
+        label="Vinyl: Mint LP",
+        description="Clean new record: open highs, quiet surface noise and rare clicks.",
         media_type="vinyl",
         hpf_hz=22.0,
         hpf_order=4,
@@ -94,8 +94,8 @@ PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
     ),
     "vinyl_classic": AnalogPresetConfig(
         name="vinyl_classic",
-        label="Vinyl: Classic '80s Used LP",
-        description="Warm harmonic color, 14.5 kHz roll-off, natural vinyl clicks & pops, gentle wow",
+        label="Vinyl: Classic (Lightly Used LP)",
+        description="Well-kept older record: softer highs, light crackle and gentle pitch drift.",
         media_type="vinyl",
         hpf_hz=28.0,
         hpf_order=4,
@@ -116,8 +116,8 @@ PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
     ),
     "vinyl_old": AnalogPresetConfig(
         name="vinyl_old",
-        label="Vinyl: Worn & Warped Vintage LP",
-        description="HF inner-groove saturation >4 kHz, warm pops, cyclic 33 1/3 RPM scratch, warped sway",
+        label="Vinyl: Worn & Warped LP",
+        description="Heavily played record: dark highs, stronger pitch wobble and a scratch every 1.8 s.",
         media_type="vinyl",
         hpf_hz=45.0,
         hpf_order=4,
@@ -138,8 +138,8 @@ PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
     ),
     "cassette_type2": AnalogPresetConfig(
         name="cassette_type2",
-        label="Cassette: Chrome CrO2 (Hi-Fi Deck)",
-        description="Smooth tape HF compression, 30 Hz–15.5 kHz, low tape hiss",
+        label="Cassette: Fresh Type II",
+        description="Good-condition Type II tape: low hiss, light pitch drift and no dropouts.",
         media_type="cassette",
         hpf_hz=30.0,
         hpf_order=3,
@@ -159,8 +159,8 @@ PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
     ),
     "cassette_type1": AnalogPresetConfig(
         name="cassette_type1",
-        label="Cassette: Ferric Type I (Classic)",
-        description="Punchy transients, 65 Hz head bump, warm hiss and occasional soft dropouts",
+        label="Cassette: Lightly Worn Type I",
+        description="Lightly worn ferric tape: fuller lows near 65 Hz, more hiss and occasional dropouts.",
         media_type="cassette",
         hpf_hz=40.0,
         hpf_order=3,
@@ -180,8 +180,8 @@ PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
     ),
     "cassette_lofi": AnalogPresetConfig(
         name="cassette_lofi",
-        label="Cassette: Lo-Fi (Worn Walkman Tape)",
-        description="Heavy tape drive, narrow 75 Hz–8.5 kHz band, strong wow/flutter and frequent dropouts",
+        label="Cassette: Worn Lo-Fi Tape",
+        description="Heavily worn tape: dark highs, strong pitch wobble and frequent dropouts.",
         media_type="cassette",
         hpf_hz=75.0,
         hpf_order=3,
@@ -830,7 +830,7 @@ def apply_analog_preset(
             pre_emph_db=cfg.pre_emph_db,
         )
 
-        # Wallace spacing loss dropouts
+        # Tape contact-loss approximation
         y = apply_cassette_dropouts(y, sample_rate, wear=cfg.dropout_wear, seed=rng)
 
         # High-frequency tape rolloff
@@ -859,6 +859,8 @@ def apply_analog_preset(
 
 def _wav_to_float32(data: np.ndarray) -> tuple[np.ndarray, np.dtype]:
     orig_dtype = data.dtype
+    if orig_dtype == np.uint8:
+        return (data.astype(np.float32) - 128.0) / 128.0, orig_dtype
     if np.issubdtype(orig_dtype, np.integer):
         info = np.iinfo(orig_dtype)
         scale = float(max(abs(info.min), info.max))
