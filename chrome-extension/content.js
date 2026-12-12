@@ -38,6 +38,7 @@
   let pendingPoll = false;
   let pollStarted = 0;
   let lastConfirmation = 0;
+  let appliedDelay = 0;
 
   // ---------- pick the largest active <video> element on the page
   function pickVideo() {
@@ -51,7 +52,12 @@
       }
       if (v.readyState < 2 || v.seeking) continue;
       const r = v.getBoundingClientRect();
-      const area = r.width * r.height * (v.paused ? 0.5 : 1);
+      const width = Math.min(r.right ?? r.width, window.innerWidth ?? r.width) - Math.max(0, r.left ?? 0);
+      const height = Math.min(r.bottom ?? r.height, window.innerHeight ?? r.height) - Math.max(0, r.top ?? 0);
+      if (width <= 0 || height <= 0) continue;
+      const style = getComputedStyle(v);
+      if (style.visibility === "hidden" || style.opacity === "0") continue;
+      const area = width * height * (v.paused ? 0.5 : 1);
       if (area > bestArea) {
         best = v;
         bestArea = area;
@@ -87,7 +93,7 @@
       border: "0",
     });
     const z = getComputedStyle(v).zIndex;
-    if (z && z !== "auto") canvas.style.zIndex = z;
+    canvas.style.zIndex = z && z !== "auto" ? z : "0";
     ctx = canvas.getContext("2d", { alpha: false });
     v.insertAdjacentElement("afterend", canvas);
 
@@ -103,6 +109,7 @@
       opacity: "0",
       transition: "opacity .3s",
     });
+    badge.style.zIndex = canvas.style.zIndex;
     canvas.insertAdjacentElement("afterend", badge);
 
     syncFullscreen();
@@ -130,6 +137,7 @@
     rafId = videoFrameId = null;
     discardFrames(frames.length);
     lastDrawnTime = -Infinity;
+    appliedDelay = 0;
     lastFrameTime = 0;
     frameInterval = 1000 / 30;
     if (canvas) canvas.remove();
@@ -277,6 +285,7 @@
       return;
     }
     if (canvas.style.visibility === "hidden") canvas.style.visibility = "visible";
+    appliedDelay = delayMs;
     lastDrawnTime = t;
     discardFrames(idx + 1);
   }
@@ -285,13 +294,14 @@
   async function poll() {
     const ticket = ++sequence;
     const candidate = pickVideo();
-    const drawn = canvas && video === candidate && lastDrawnTime !== -Infinity;
+    if (canvas?.isConnected === false) detach();
+    const drawn = canvas && video === candidate && appliedDelay === delayMs && lastDrawnTime !== -Infinity;
     const mode = drawn ? "rendering" : video ? "buffering" : unsupported && !candidate ? "unsupported" : "idle";
     pendingPoll = true;
     pollStarted = performance.now();
     let st;
     try {
-      st = await chrome.runtime.sendMessage({type: "sonos-state", score, mode,
+      st = await chrome.runtime.sendMessage({type: "sonos-state", score, mode, appliedMs: drawn ? appliedDelay : 0,
         size: drawn ? canvas.width + "x" + canvas.height : ""});
     } catch {
       st = null;
@@ -302,10 +312,15 @@
     const next = Math.min(5000, Math.max(0, st?.video_delay_ms || 0));
     const key = st?.session + "/" + st?.generation;
     enabled = !!(st?.playing && st.video_delay_enabled && st.selected !== false && next > 0);
-    if (!enabled || key !== session || video !== candidate || next !== delayMs) {
+    if (!enabled || key !== session || video !== candidate) {
       if (video) detach();
       session = key;
+    }
+    // Keep the frame history while tuning. A longer delay holds the last
+    // picture until the buffer catches up. A shorter one skips ahead.
+    if (delayMs !== next) {
       delayMs = next;
+      if (video) showBadge();
     }
     if (enabled) {
       lastConfirmation = performance.now();

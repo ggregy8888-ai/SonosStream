@@ -19,7 +19,7 @@ function expireFrames() {
 function chooseFrame(tabId, frameId, msg) {
   const frames = tabs.get(tabId) || new Map();
   if (msg) {
-    frames.set(frameId, {at: Date.now(), score: msg.score, mode: msg.mode, size: msg.size});
+    frames.set(frameId, {at: Date.now(), score: msg.score, appliedMs: msg.appliedMs, mode: msg.mode, size: msg.size});
     tabs.set(tabId, frames);
   }
   let winner;
@@ -73,8 +73,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     getState().then(state => {
       if (!state) return sendResponse(null);
       const current = chooseFrame(tabId);
+      const changing = current?.mode === "rendering" && current.appliedMs !== state.video_delay_ms;
       sendResponse({...state, selected: !sender.tab || current?.id === frameId,
-        mode: current?.mode || "idle", size: current?.size || ""});
+        mode: changing ? "buffering" : current?.mode || "idle", size: current?.size || ""});
     });
     return true;
   }

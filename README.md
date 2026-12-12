@@ -6,6 +6,8 @@ Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audi
 
 **Watching YouTube?** Sonos buffers audio, so the picture can arrive first. The optional Chrome extension holds back the picture to match your room. It leaves Windows audio alone. This is useful for watching video, but the speaker delay still matters for games and live monitoring.
 
+**Already using 1.5?** This fix keeps the same version number. After updating the files, click **Reload** in `chrome://extensions` and refresh your video tabs. The updated popup shows status only. Use **Measure delay** in the Windows app.
+
 ## What's changed since the first build
 
 | Version | Changes |
@@ -14,6 +16,8 @@ Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audi
 | [1.2](https://github.com/ggregy8888-ai/SonosStream/commit/9547f99) | Improved group coordinator handling, format changes and buffer resets. Restricted audio requests to the selected speaker and coordinator. Updated desktop controls and documented the analog model. |
 | [1.4](https://github.com/ggregy8888-ai/SonosStream/commit/fa2a282) | Added microphone calibration from Chrome, refined preset descriptions and improved drift control, video buffering and playback handoff when another source takes over. |
 | [1.5](https://github.com/ggregy8888-ai/SonosStream/commit/b431f3a) | Separate measurements and manual adjustments for each room and format. Measure, cancel or undo in the desktop app. The Chrome popup is read-only. Added compact controls, diagnostics and a Windows installer with rollback. |
+
+**Latest 1.5 fix:** Changing a nonzero delay used to clear the video buffer on every adjustment. Chrome now keeps the queued frames. Increasing the delay can briefly hold the picture while the buffer fills. Decreasing it skips ahead. Set the delay to zero to return to the original picture.
 
 Version numbers follow the bundled extension. The first public commit includes extension 1.1.
 
@@ -45,7 +49,8 @@ The popup shows the desktop connection, room, format, video sync and extension v
 ### If playback looks wrong
 
 - **Back on PC speakers?** Press **Stop** or close the desktop app. The extension releases its delayed picture when it detects the stop or loses contact. Refresh an old video tab if it still shows delayed frames after an extension update.
-- **Video looks softer?** The extension limits estimated frame storage to 128 MiB per page frame. Longer delays and higher frame rates can reduce resolution. The popup reports the drawn frame size. Protected video may prevent capture.
+- **Video looks softer?** The extension limits estimated frame storage to 128 MiB per page frame. Longer delays and higher frame rates can reduce resolution. The popup reports the drawn frame size.
+- **Netflix or other protected video?** Video sync requires access to the frames. The extension skips encrypted players, so Netflix video sync is unsupported.
 - **Drift after a long session?** Try **Reset buffer**. It briefly reopens the stream. Recheck the delay after changing rooms or formats. Network conditions and device buffering affect the result.
 - **Audio works but sync is unavailable?** The extension talks to a local control API on `127.0.0.1`, ports 8765 through 8768. If all four are busy, audio can continue without video sync.
 

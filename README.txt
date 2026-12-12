@@ -12,9 +12,14 @@ SONOS STREAM 1.5 | WINDOWS QUICK START
    microphone near the speaker and select Measure delay on PC. Expect three tones.
    Cancel on PC. Chrome shows status only. Adjust by 50 ms or use Undo measurement.
    Settings are saved separately for each room and format.
+   Changing the delay keeps buffered frames. The picture may briefly hold
+   when you increase the delay or skip ahead when you decrease it.
+   Netflix and other DRM-protected video are unsupported for video sync.
 5. Press Stop to return to normal video. If needed, refresh the video tab.
 
 UPDATES AND RECOVERY
+This slider fix keeps version 1.5. Reload Chrome's extension even if you
+already see 1.5 after updating the files.
 Run install.bat from the new download with the app closed. Reload the
 extension in Chrome, check for version 1.5 and refresh open video tabs.
 Managed installs run from %LOCALAPPDATA%\Programs\SonosStream.
