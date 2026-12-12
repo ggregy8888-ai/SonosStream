@@ -14,11 +14,33 @@ const document={hidden:false,querySelector:()=>v,querySelectorAll:()=>[v],addEve
 vm.runInNewContext(content,{window:{},document,chrome:{runtime:{sendMessage:m=>msg(m,{tab:{id:5},frameId:0})}},getComputedStyle:()=>({zIndex:"auto"}),requestAnimationFrame:fn=>{draw=fn;return 1},cancelAnimationFrame:()=>draw=null,setInterval:fn=>tick=fn,setTimeout:()=>1,clearTimeout(){},performance:{now:()=>now},createImageBitmap:async(v,o)=>({width:o.resizeWidth,height:o.resizeHeight,close:()=>closeCount++})});
 await flush();assert.equal(nodes.size,2);
 frame(10,{expectedDisplayTime:10});await flush();now=1300;draw(now);assert.equal(closeCount,1);tick();await flush();
-vm.runInNewContext(popup,{document:{getElementById:id=>elements[id]??={addEventListener(){}}},chrome:{tabs:{query:async()=>[{id:5}]},runtime:{...runtime,sendMessage:m=>msg(m,{url:"ext/popup.html"})}},setTimeout(){}});
-await flush();assert.match(elements.video.textContent,/1290/);assert.match(elements.status.textContent,/1240/);
+const html = await fs.readFile(new URL("popup.html", dir), "utf8");
+assert.doesNotMatch(html, /<button|<input|Measure delay/i);
+assert.doesNotMatch(bg + popup, /sonos-calibrate|api\/calibrate/);
+let refresh;
+vm.runInNewContext(popup, {
+  document: {getElementById: id => elements[id] ??= {}},
+  chrome: {tabs: {query: async () => [{id: 5}]}, runtime: {...runtime, sendMessage: m => msg(m, {url:"ext/popup.html"})}},
+  setTimeout(fn) { refresh = fn; }
+});
+await flush();
+assert.equal(elements.version.textContent, "v1.5");
+assert.equal(elements.status.textContent, "Connected");
+assert.equal(elements.room.textContent, "Living");
+assert.equal(elements.format.textContent, "WAV");
+assert.equal(elements.delay.textContent, "1290 ms");
+assert.match(elements.video.textContent, /^Active/);
+st.playing = false;
+await refresh();
+assert.equal(elements.video.textContent, "Off");
+assert.equal(elements.delay.textContent, "—");
+st.playing = true;
 v.seeking=true;handlers.seeking();await flush();assert.equal(nodes.size,0);v.seeking=false;tick();await flush();assert.equal(nodes.size,2);
 st.video_delay_ms=0;tick();await flush();assert.equal(nodes.size,0);
 st.video_delay_ms=1240;tick();await flush();assert.equal(nodes.size,2);
 stop=true;tick();await flush();assert.equal(nodes.size,0);assert.equal(frame,null);assert.equal(draw,null);
-console.log("Chrome scripts: overlay, draw, measurement + adjustment, seek, zero delay and disconnect passed.");
+await refresh();
+assert.equal(elements.status.textContent, "Disconnected");
+assert.equal(elements.room.textContent, "—");
+console.log("Read-only popup, overlay, seek, zero delay and disconnect passed.");
 }

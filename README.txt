@@ -9,8 +9,8 @@ SONOS STREAM 1.5 | WINDOWS QUICK START
    %LOCALAPPDATA%\Programs\SonosStream\chrome-extension
    Manual installs use the chrome-extension folder in the source tree.
 4. Once Sonos is receiving the stream, pause other audio, place the default
-   microphone near the speaker and select Measure delay. Expect three tones.
-   Cancel from either window. Adjust by 50 ms or use Undo measurement.
+   microphone near the speaker and select Measure delay on PC. Expect three tones.
+   Cancel on PC. Chrome shows status only. Adjust by 50 ms or use Undo measurement.
    Settings are saved separately for each room and format.
 5. Press Stop to return to normal video. If needed, refresh the video tab.
 

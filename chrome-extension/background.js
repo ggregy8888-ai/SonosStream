@@ -56,29 +56,6 @@ async function readState() {
   return null;
 }
 
-async function startCalibration(cancelId) {
-  const state = await getState();
-  if (!cancelId && !state?.playing) return { message: "Start Sonos Stream playback first." };
-  if (!state?.version) return {message: "Update Sonos Stream to 1.5."};
-  if (!cancelId && !state.can_calibrate) return {message: "Wait for system audio to reach Sonos."};
-  const port = goodPort;
-  try {
-    const response = await fetch("http://127.0.0.1:" + port + "/api/calibrate", {
-      method: "POST",
-      headers: {
-        "X-Sonos-Calibration": "1",
-        "X-Sonos-Action": cancelId ? "cancel" : "start",
-        "X-Sonos-Job": cancelId || "",
-      },
-      signal: AbortSignal.timeout(2000),
-    });
-    if (response.status === 202 || response.status === 409) return await response.json();
-  } catch (e) {
-    // The local app may have stopped while the popup was open.
-  }
-  return { message: "Could not start calibration. Check Sonos Stream and try again." };
-}
-
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "sonos-state") {
     const tabId = sender.tab?.id ?? msg.tabId;
@@ -99,10 +76,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({...state, selected: !sender.tab || current?.id === frameId,
         mode: current?.mode || "idle", size: current?.size || ""});
     });
-    return true;
-  }
-  if (msg?.type === "sonos-calibrate" && sender.url === chrome.runtime.getURL("popup.html")) {
-    startCalibration(msg.cancelId).then(sendResponse);
     return true;
   }
 });

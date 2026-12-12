@@ -13,7 +13,7 @@ Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audi
 | [First build](https://github.com/ggregy8888-ai/SonosStream/commit/4e23210) | Windows audio streaming, browser video delay and six vinyl and cassette presets were already available. |
 | [1.2](https://github.com/ggregy8888-ai/SonosStream/commit/9547f99) | Improved group coordinator handling, format changes and buffer resets. Restricted audio requests to the selected speaker and coordinator. Updated desktop controls and documented the analog model. |
 | [1.4](https://github.com/ggregy8888-ai/SonosStream/commit/fa2a282) | Added microphone calibration from Chrome, refined preset descriptions and improved drift control, video buffering and playback handoff when another source takes over. |
-| [1.5](https://github.com/ggregy8888-ai/SonosStream/commit/b431f3a) | Separate measurements and manual adjustments for each room and format. Measure or cancel from either window, undo a measurement on desktop, and see the active video state in Chrome. Added compact controls, diagnostics and a Windows installer with rollback. |
+| [1.5](https://github.com/ggregy8888-ai/SonosStream/commit/b431f3a) | Separate measurements and manual adjustments for each room and format. Measure, cancel or undo in the desktop app. The Chrome popup is read-only. Added compact controls, diagnostics and a Windows installer with rollback. |
 
 Version numbers follow the bundled extension. The first public commit includes extension 1.1.
 
@@ -36,11 +36,11 @@ Version numbers follow the bundled extension. The first public commit includes e
    ```
 
    For manual installs, choose `chrome-extension` inside your project folder. On later updates, click **Reload** on the extension card, check for **1.5** and refresh open video tabs.
-2. Start **System audio** playback to Sonos. Pause other audio, place the Windows default microphone near the speaker and select **Measure delay** in the app or extension. Expect three short tones over about 20 seconds. The desktop app uses the microphone for this measurement and keeps the recording in memory. You can cancel from either window.
+2. Start **System audio** playback to Sonos. Pause other audio, place the Windows default microphone near the speaker and select **Measure delay** in the Windows app. Expect three short tones over about 20 seconds. The desktop app uses the microphone for this measurement and keeps the recording in memory. Use **Cancel** in the desktop app to stop the measurement.
 3. A successful measurement turns on sync for the selected room and format. A weak, inconsistent or out-of-range result leaves the previous delay in place. If lips move before you hear the words, increase the delay. If the voice comes first, decrease it.
 4. For example, **1,240 ms measured + 50 ms adjustment = 1,290 ms applied**. **Undo measurement** restores the previous setting until the next edit. Open **Advanced & diagnostics** for the full slider, automatic buffer reset and a diagnostic report you can copy.
 
-The popup shows the room, format and video state. The desktop app checks for recent audio delivery to the current receiver. This is a network check. Only an acoustic test can tell you when sound reaches your seat.
+The popup shows the desktop connection, room, format, video sync and extension version. Video delay appears only while the active tab is drawing delayed frames. The desktop app checks for recent audio delivery to the current receiver. This is a network check. Only an acoustic test can tell you when sound reaches your seat.
 
 ### If playback looks wrong
 

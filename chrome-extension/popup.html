@@ -8,23 +8,25 @@
     :root { color-scheme: light dark; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
     body { box-sizing: border-box; margin: 0; padding: 16px; width: 290px; }
     h1 { display:flex; justify-content:space-between; margin: 0; font-size: 17px; }
-    p { margin: 8px 0 12px; }
-    button {
-      width: 100%; padding: 8px; border: 0; border-radius: 6px;
-      background: #10675f; color: white; font: inherit; font-weight: 600;
-    }
-    button:disabled { opacity: 0.6; }
-    button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
-    #status { margin-bottom: 0; min-height: 3em; }
+    small, dt { color: #53636b; font-weight: 400; }
+    #status { display:flex; align-items:center; gap:7px; margin:4px 0 14px; }
+    #status::before { content:""; width:8px; height:8px; background:#92999f; border-radius:50%; }
+    #status.online::before { background:#149371; }
+    dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 14px;
+         border-top:1px solid #89999b55; margin:0; padding-top:12px; }
+    dd { margin:0; text-align:right; font-weight:600; overflow-wrap:anywhere; }
+    @media (prefers-color-scheme: dark) { small, dt { color:#b8c5cb; } }
   </style>
 </head>
 <body>
   <h1>Sonos Stream <small id="version"></small></h1>
-  <p id="room"></p>
-  <strong id="video"></strong>
-  <p id="help">Pause other audio. Place the Windows microphone near Sonos. Three tones take about 20 seconds.</p>
-  <button id="calibrate" type="button" disabled>Measure delay</button>
-  <p id="status" role="status">Connecting to Sonos Stream...</p>
+  <p id="status" role="status">Connecting…</p>
+  <dl>
+    <dt>Room</dt><dd id="room">—</dd>
+    <dt>Format</dt><dd id="format">—</dd>
+    <dt>Video delay</dt><dd id="delay">—</dd>
+    <dt>Video sync</dt><dd id="video">Off</dd>
+  </dl>
   <script src="popup.js"></script>
 </body>
 </html>
