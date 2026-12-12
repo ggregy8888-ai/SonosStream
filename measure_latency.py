@@ -85,7 +85,7 @@ def measure_via_app():
         headers={"X-Sonos-Calibration": "1"},
     )
     try:
-        read_json(request)
+        job_id = read_json(request).get("job_id")
     except HTTPError as exc:
         if exc.code == 409:
             reply = json.load(exc)
@@ -97,6 +97,8 @@ def measure_via_app():
         time.sleep(0.5)
         state = read_json(base_url + "/api/state")
         result = state["calibration"]
+        if job_id and result.get("job_id") != job_id:
+            raise RuntimeError("The measurement session changed.")
         if result["status"] == "done":
             return result["delay_ms"]
         if result["status"] == "error":

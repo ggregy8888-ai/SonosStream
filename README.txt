@@ -11,14 +11,16 @@ It also includes a companion Chrome extension that delays browser video frames
 in real time so YouTube/Twitch/web video stays in lip-sync with Sonos audio.
 
 QUICK INSTALLATION (One-Time)
-1. Extract the SonosStream folder to a permanent location, e.g. C:\SonosStream
-   (do not run directly from a ZIP archive or move the folder afterward, or the
-   Desktop shortcut will break).
+1. Extract the download and close any running copy.
 2. Double-click install.bat.
    - If Python 3 is missing, install.bat installs Python 3.12 via winget.
      Close the window and run install.bat a second time to install packages.
    - Installs dependencies from requirements.txt (soco, soundcard, numpy,
      scipy, lameenc, soundfile) and creates a "Sonos Stream" Desktop shortcut.
+   - Installed files use %LOCALAPPDATA%\Programs\SonosStream.
+     Setup keeps the previous managed release for install.bat rollback.
+     Use install.bat uninstall to remove installed files. Preferences are kept.
+     See README.md for maintenance commands after deleting the download.
 3. Optional manual install:
    py -3 -m pip install -r requirements.txt
    py -3 sonos_stream.pyw
@@ -41,7 +43,7 @@ STREAM FORMATS & LATENCY CONTROL
 - Auto-reset latency during pauses (enabled by default): if Wi-Fi jitter or
   PC/Sonos crystal clock drift builds extra buffer lag, Sonos Stream silently
   reopens the stream during a >1.5 s pause and snaps latency back to minimum.
-- "Reset Latency" button: manual instant buffer flush without changing format.
+- "Reset buffer" button: manual instant buffer flush without changing format.
 - Measure actual acoustic latency: run measure_latency.bat while playing with
   other audio paused and a microphone near your Sonos speaker. The utility
   logs the result without changing Chrome's saved delay.
@@ -69,9 +71,15 @@ CHROME VIDEO DELAY EXTENSION (Lip-Sync for Browser Video)
 One-time setup:
 1. Open chrome://extensions in Chrome.
 2. Enable "Developer mode" in the top-right corner.
-3. Click "Load unpacked" and select the chrome-extension folder inside SonosStream.
+3. Remove any previous portable copy. Click "Load unpacked" and select
+   %LOCALAPPDATA%\Programs\SonosStream\chrome-extension (managed install)
+   or chrome-extension inside your source folder (manual install).
+4. After updates click Reload and refresh your video tabs. Check version 1.5.
+5. Measure delay is available on desktop and in Chrome for System audio.
+   Pause other sound and place the Windows microphone near Sonos.
+   Cancel stops a measurement. Undo measurement restores the previous delay.
 Usage:
-- Controlled directly from the Sonos Stream app (per-format delay memory,
+- Controlled directly from the Sonos Stream app (per-room and per-format delay memory,
   0.00-5.00 s slider + +/-0.05 s / +/-0.1 s nudge buttons).
 - Note: DRM-protected streams (Netflix, paid protected movies) block canvas
   frame capture by browser security design.

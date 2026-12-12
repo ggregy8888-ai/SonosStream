@@ -11,6 +11,8 @@ Launch: double-click the "Sonos Stream" Desktop shortcut (created by install.bat
 """
 
 import argparse
+import uuid
+from datetime import datetime
 import json
 import os
 import queue
@@ -28,6 +30,7 @@ _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
+import stream_settings
 from analog_presets import PRESET_CHOICES, PRESET_CONFIGS, AnalogPresetStreamProcessor
 from latency_calibration import LatencyCalibration, VIDEO_API_PORTS
 
@@ -134,20 +137,11 @@ LOG = StreamLog()
 # ---------------------------------------------------------------- settings
 
 def load_settings():
-    try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return stream_settings.load(SETTINGS_FILE)
 
 
 def save_settings(data):
-    try:
-        os.makedirs(SETTINGS_DIR, exist_ok=True)
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    stream_settings.save(SETTINGS_FILE, data)
 
 
 # ---------------------------------------------------------------- stream broadcaster
@@ -165,6 +159,8 @@ class Broadcaster:
         self.error = None
         self.dropped_s = 0.0
         self.dropped_since_sync_s = 0.0
+        self.last_delivery = None
+        self.source_changed = False
         self.gen = 0
         self._drop_lock = threading.Lock()
         self.stats = {}
@@ -180,6 +176,11 @@ class Broadcaster:
             "sil_blocks": 0,
             "drift_drops": 0,
         }
+
+    def receiving(self):
+        delivery = self.last_delivery
+        return bool(delivery and delivery[0] == self.gen and self.count()
+                    and time.monotonic() - delivery[1] < 3 and not self.source_changed)
 
     def queued(self):
         with self._lock:
@@ -241,6 +242,8 @@ class Broadcaster:
     def remove(self, q):
         with self._lock:
             self._clients.discard(q)
+            if not self._clients:
+                self.last_delivery = None
 
     def count(self):
         with self._lock:
@@ -348,6 +351,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                     if data is None:
                         continue
                 self.wfile.write(data)
+                b.last_delivery = (my_gen, time.monotonic())
                 b.stats["sent_bytes"] += len(data)
         except (ConnectionError, OSError) as e:
             LOG.write(f"client {self.client_address[1]} disconnected: {type(e).__name__}")
@@ -369,7 +373,12 @@ class VideoStateHandler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] != API_PATH:
             self.send_error(404)
             return
-        self.server.last_api_hit = time.monotonic()
+        report = self.headers.get("X-Sonos-Video", "")
+        if report in ("idle", "buffering", "rendering", "unsupported"):
+            self.server.last_api_hit = time.monotonic()
+            self.server.video_report = report
+            size = self.headers.get("X-Sonos-Size", "")
+            self.server.buffer_size = size if size.replace("x", "").isdigit() and len(size) <= 11 else ""
         self._json(200, self.server.state_fn())
 
     def do_POST(self):
@@ -388,11 +397,17 @@ class VideoStateHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         try:
-            self.server.calibrate_fn(apply=query != "apply=0")
+            action = self.headers.get("X-Sonos-Action", "start")
+            if action == "cancel":
+                job_id = self.server.calibrate_fn(cancel=self.headers.get("X-Sonos-Job", ""))
+            elif action == "start":
+                job_id = self.server.calibrate_fn(apply=query != "apply=0")
+            else:
+                raise RuntimeError("Unknown action.")
         except RuntimeError as e:
             self._json(409, {"message": str(e)})
             return
-        self._json(202, {"status": "running"})
+        self._json(202, {"status": "running" if action == "start" else "cancelled", "job_id": job_id})
 
     def _local_host(self):
         return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
@@ -443,6 +458,8 @@ def start_video_api(state_fn, calibrate_fn=None):
         srv.state_fn = state_fn
         srv.calibrate_fn = calibrate_fn
         srv.last_api_hit = 0.0
+        srv.video_report = "idle"
+        srv.buffer_size = ""
         srv.start_serving()
         return srv
     return None
@@ -874,7 +891,7 @@ class AudioStreamer:
                 raise RuntimeError("Start Sonos playback before calibrating.")
             if not self.fmt.get("loopback"):
                 raise RuntimeError("Choose a System audio source before calibrating.")
-            if not self.broadcaster.count():
+            if not self.broadcaster.receiving():
                 raise RuntimeError("Wait for the Sonos speaker to connect before calibrating.")
             if self.calibration is not None and self.calibration.busy:
                 raise RuntimeError("Calibration is already running.")
@@ -898,6 +915,7 @@ class AudioStreamer:
 
             self._calibration_worker = threading.Thread(target=work, daemon=True)
             self._calibration_worker.start()
+            return calibration.job_id
         finally:
             self._operation_lock.release()
 
@@ -924,7 +942,7 @@ class AudioStreamer:
             self.on_resync_cb = on_resync
             pcm_q = queue.Queue(maxsize=200)
             fmt = self.fmt = {}
-            self._ctrl = {"reinit_req": None, "dry_silence_s": 0.0}
+            self._ctrl = {"reinit_req": None, "dry_silence_s": 0.0, "session": uuid.uuid4().hex}
             self._last_sync_at = time.monotonic()
             self._needs_resync = False
             self._stream_uris = set()
@@ -934,8 +952,16 @@ class AudioStreamer:
             allowed_clients = (speaker_ip, coordinator.ip_address) if coordinator else ("127.0.0.1",)
             broadcaster.reset(need_preamble=True, fmt=self.out_fmt)
             self.server = start_http_server(broadcaster, stop, host=host, allowed_clients=allowed_clients)
-            def calibrate(*, apply):
-                self.start_calibration(stop, apply=apply)
+            def calibrate(*, apply=True, cancel=None):
+                if cancel is not None:
+                    job = self.calibration
+                    if stop.is_set() or not job or cancel != job.job_id:
+                        raise RuntimeError("Measurement session changed.")
+                    job.cancel("Measurement cancelled.")
+                    return job.job_id
+                if not state_fn().get("playing"):
+                    raise RuntimeError("Wait for playback to start.")
+                return self.start_calibration(stop, apply=apply)
 
             self.video_server = start_video_api(state_fn, calibrate) if state_fn else None
 
@@ -977,6 +1003,7 @@ class AudioStreamer:
         url = f"http://{host}:{port}{FORMATS[self.out_fmt]['path']}"
         if refresh:
             url += f"?r={int(time.monotonic() * 1000)}"
+        self.broadcaster.source_changed = False
         self._stream_uris.add(url)
         LOG.write(f"Sonos play_uri {url}")
         sonos_play(self.speaker_ip, url, self.out_fmt, coordinator=coordinator)
@@ -1033,6 +1060,7 @@ class AudioStreamer:
         prev = dict(broadcaster.stats)
         coord = None
         last_sonos_state = None
+        check_uri_at = 0.0
         while not stop.wait(1.0):
             st = dict(broadcaster.stats)
             d = {k: st[k] - prev.get(k, 0) for k in st}
@@ -1043,6 +1071,12 @@ class AudioStreamer:
                 try:
                     if coord is None:
                         coord = sonos_coordinator(self.speaker_ip)
+                    if time.monotonic() >= check_uri_at:
+                        check_uri_at = time.monotonic() + 3
+                        generation = broadcaster.gen
+                        uri = coord.get_current_media_info().get("uri", "")
+                        if uri and generation == broadcaster.gen and not stop.is_set():
+                            broadcaster.source_changed = normalize_uri(uri) not in self._stream_uris
                     info = coord.get_current_transport_info()
                     sonos_state = info.get("current_transport_state")
                     sonos = f" sonos={sonos_state}"
@@ -1118,17 +1152,17 @@ class AudioStreamer:
 # ---------------------------------------------------------------- Sonos
 
 def find_speakers(timeout=5):
-    """Return [(name, ip)] — stereo pairs appear as a single room."""
+    """Keep distinct visible rooms even when their display names match."""
     import soco
 
-    zones = soco.discover(timeout=timeout) or set()
-    result = {}
-    for z in zones:
+    rooms = {}
+    for zone in soco.discover(timeout=timeout) or ():
         try:
-            result[z.player_name] = z.ip_address
-        except Exception:
-            continue
-    return sorted(result.items(), key=lambda x: x[0].lower())
+            if zone.is_visible:
+                rooms[zone.uid] = (zone.player_name, zone.ip_address, zone.uid)
+        except Exception as exc:
+            LOG.write(f"Discovery failed: {type(exc).__name__}")
+    return sorted(rooms.values(), key=lambda room: room[0].casefold())
 
 
 def local_ip_towards(ip):
@@ -1169,12 +1203,14 @@ def sonos_play(speaker_ip, url, out_fmt=DEFAULT_FORMAT, *, coordinator=None):
         coord.play_uri(url, meta=didl_for(url, title, FORMATS[out_fmt]["mime"]))
 
 
+def normalize_uri(uri):
+    return uri.replace("x-rincon-mp3radio:", "http:", 1)
+
+
 def owns_sonos_stream(coordinator, stream_uris):
     try:
         uri = coordinator.get_current_media_info()["uri"]
-        if uri.startswith("x-rincon-mp3radio:"):
-            uri = "http:" + uri.removeprefix("x-rincon-mp3radio:")
-        return uri in stream_uris
+        return normalize_uri(uri) in stream_uris
     except Exception:
         return False
 
@@ -1226,7 +1262,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import ttk, messagebox
 
     cli_args = parse_args(argv)
     settings = load_settings()
@@ -1242,16 +1278,35 @@ def main(argv=None):
         "vol_job": None,
     }
 
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
-    root.title(APP_NAME)
+    root.title(f"{APP_NAME}  1.5")
     root.resizable(False, False)
-    try:
-        root.tk.call("tk", "scaling", 1.3)
-    except tk.TclError:
-        pass
+    scale = root.winfo_fpixels("1i") / 96
+    accent = "#10675F"
+    state.update(room_id="", undo=None, save_job=None, volume_seq=0, switch=False)
+    save_error = tk.StringVar()
+    def flush_settings():
+        if state["save_job"]:
+            root.after_cancel(state["save_job"])
+            state["save_job"] = None
+        try:
+            save_settings(settings)
+            save_error.set("")
+        except OSError:
+            save_error.set("Settings could not be saved. Check folder access.")
+
+    def schedule_save():
+        if state["save_job"]:
+            root.after_cancel(state["save_job"])
+        state["save_job"] = root.after(350, flush_settings)
 
     style = ttk.Style(root)
+    style.configure("Accent.TLabel", foreground=accent, font=("Segoe UI", 10, "bold"))
     style.configure("Field.TLabel", font=("Segoe UI", 10, "bold"))
+    style.configure("Status.TLabel", foreground=accent, font=("Segoe UI", 10, "bold"))
     style.configure("Hint.TLabel", foreground="#536170")
     style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 4))
     style.configure("Nudge.TButton", padding=(4, 2))
@@ -1264,7 +1319,7 @@ def main(argv=None):
     canvas.grid(row=0, column=0, sticky="nsew")
     root.rowconfigure(0, weight=1)
     root.columnconfigure(0, weight=1)
-    frm = ttk.Frame(canvas, padding=(18, 14, 18, 6))
+    frm = ttk.Frame(canvas, padding=tuple(round(n * scale) for n in (16, 12, 16, 6)))
     frm.columnconfigure(1, weight=1)
     content_window = canvas.create_window((0, 0), window=frm, anchor="nw")
 
@@ -1275,7 +1330,7 @@ def main(argv=None):
 
     def fit_window():
         root.update_idletasks()
-        w = max(frm.winfo_reqwidth(), footer.winfo_reqwidth())
+        w = max(round(430 * scale), frm.winfo_reqwidth(), footer.winfo_reqwidth())
         h = frm.winfo_reqheight()
         max_h = max(180, root.winfo_screenheight() - footer.winfo_reqheight() - 120)
         canvas.configure(width=w, height=min(h, max_h), scrollregion=(0, 0, w, h))
@@ -1292,6 +1347,14 @@ def main(argv=None):
 
     root.bind_all("<MouseWheel>", on_wheel)
 
+    def reveal_control(event):
+        widget = event.widget
+        if not str(widget).startswith(str(frm) + "."):
+            return
+        y = widget.winfo_rooty() - canvas.winfo_rooty()
+        if y < 0 or y + widget.winfo_height() > canvas.winfo_height():
+            canvas.yview_moveto((widget.winfo_rooty() - frm.winfo_rooty() - 12) / max(frm.winfo_height(), 1))
+    root.bind("<FocusIn>", reveal_control, add="+")
     source_var = tk.StringVar()
     source_box = ttk.Combobox(frm, textvariable=source_var, state="readonly", width=39)
     source_box.grid(row=0, column=1, columnspan=2, sticky="ew", pady=(0, 6))
@@ -1328,7 +1391,7 @@ def main(argv=None):
     ttk.Label(frm, text="Analog preset", style="Field.TLabel").grid(row=3, column=0, sticky="w", padx=(0, 14))
     preset_desc_var = tk.StringVar(value=PRESET_CONFIGS[saved_preset].description)
     frm.rowconfigure(4, minsize=34)
-    ttk.Label(frm, textvariable=preset_desc_var, style="Hint.TLabel", wraplength=276).grid(
+    ttk.Label(frm, textvariable=preset_desc_var, style="Hint.TLabel", wraplength=int(265 * scale)).grid(
         row=4, column=1, columnspan=2, sticky="nw", pady=(3, 0)
     )
 
@@ -1338,7 +1401,7 @@ def main(argv=None):
     levels.columnconfigure(0, weight=1)
     ttk.Label(levels, text="Sonos volume", style="Field.TLabel").grid(row=0, column=0, sticky="w")
     vol_var = tk.IntVar(value=20)
-    vol_label = ttk.Label(levels, text="20", style="Field.TLabel")
+    vol_label = ttk.Label(levels, text="--", style="Accent.TLabel")
     vol_label.grid(row=0, column=1, sticky="e")
     vol_scale = ttk.Scale(levels, from_=0, to=100, orient="horizontal", variable=vol_var, length=160)
     vol_scale.grid(row=1, column=0, sticky="ew", padx=(0, 12), pady=(4, 0))
@@ -1346,24 +1409,15 @@ def main(argv=None):
     vol_nudge.grid(row=1, column=1, sticky="e", pady=(4, 0))
 
     # --- Chrome video delay (saved per stream format)
-    room_delays = settings.get("video_calibrations_ms")
-    if not isinstance(room_delays, dict):
-        room_delays = {}
-        settings["video_calibrations_ms"] = room_delays
-
     def active_room():
-        return state["room"] if state["playing"] else speaker_var.get()
+        return state["room_id"]
 
-    def delays_for_room():
-        delays = room_delays.get(active_room())
-        return delays if isinstance(delays, dict) else {}
+    def current_profile(fmt):
+        return stream_settings.profile(settings, active_room(), fmt)
 
     def delay_for(fmt):
-        measured = delays_for_room().get(fmt)
-        if isinstance(measured, int) and 0 <= measured <= VIDEO_DELAY_MAX * 1000:
-            return measured / 1000
-        delay = float(settings.get(f"video_delay_{fmt}", settings.get("video_delay", 2.0)))
-        return min(max(delay, 0.0), VIDEO_DELAY_MAX)
+        item = current_profile(fmt)
+        return (item["base_ms"] + item["offset_ms"]) / 1000
 
     def current_fmt():
         label = fmt_var.get()
@@ -1377,38 +1431,42 @@ def main(argv=None):
         "video_on": bool(settings.get("video_on", True)),
         "delay_ms": round(delay_saved * 1000),
         "format": fmt_saved,
+        "base_ms": None, "offset_ms": 0, "room": "",
     }
 
     ttk.Separator(levels).grid(row=2, column=0, columnspan=2, sticky="ew", pady=9)
     video_on_var = tk.BooleanVar(value=shared["video_on"])
     ttk.Checkbutton(levels, text="Chrome video sync", variable=video_on_var).grid(row=3, column=0, sticky="w")
     delay_var = tk.DoubleVar(value=delay_saved)
-    delay_label = ttk.Label(levels, text=f"{delay_saved:.2f} s", style="Field.TLabel")
+    delay_label = ttk.Label(levels, text=f"{round(delay_saved * 1000)} ms", style="Accent.TLabel")
     delay_label.grid(row=3, column=1, sticky="e")
+    advanced = ttk.Frame(levels)
+    advanced.columnconfigure(0, weight=1)
     delay_scale = ttk.Scale(
-        levels, from_=0, to=VIDEO_DELAY_MAX, orient="horizontal", variable=delay_var, length=160
+        advanced, from_=0, to=VIDEO_DELAY_MAX, orient="horizontal", variable=delay_var, length=160
     )
-    delay_scale.grid(row=4, column=0, sticky="ew", padx=(0, 12), pady=(4, 0))
+    delay_scale.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(4, 0))
     nudge = ttk.Frame(levels)
-    nudge.grid(row=4, column=1, sticky="e", pady=(4, 0))
-    levels.rowconfigure(5, minsize=34)
-    ext_var = tk.StringVar(value="Delay saved per stream format.")
-    ttk.Label(levels, textvariable=ext_var, style="Hint.TLabel", wraplength=355).grid(
+    nudge.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+    levels.rowconfigure(5, minsize=round(39 * scale))
+    ext_var = tk.StringVar(value="Original video · Start playback to sync.")
+    ttk.Label(levels, textvariable=ext_var, style="Hint.TLabel", wraplength=int(370 * scale)).grid(
         row=5, column=0, columnspan=2, sticky="w", pady=(4, 0)
     )
 
     auto_resync_var = tk.BooleanVar(value=bool(settings.get("auto_resync", True)))
     ttk.Checkbutton(
-        footer, text="Auto-reset latency during pauses", variable=auto_resync_var
-    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        advanced, text="Auto-reset buffer during pauses", variable=auto_resync_var
+    ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
     play_btn = ttk.Button(footer, text="Play", style="Primary.TButton")
     play_btn.grid(row=1, column=0, sticky="ew", padx=(0, 4))
-    resync_btn = ttk.Button(footer, text="Reset latency")
+    resync_btn = ttk.Button(footer, text="Reset buffer")
     resync_btn.grid(row=1, column=1, sticky="ew", padx=(4, 0))
     resync_btn.state(["disabled"])
 
+    footer.rowconfigure(2, minsize=round(43 * scale))
     status_var = tk.StringVar(value="Searching for Sonos speakers...")
-    ttk.Label(footer, textvariable=status_var, style="Hint.TLabel", wraplength=355).grid(
+    ttk.Label(footer, textvariable=status_var, style="Status.TLabel", wraplength=int(370 * scale)).grid(
         row=2, column=0, columnspan=2, sticky="w", pady=(8, 0)
     )
 
@@ -1418,87 +1476,223 @@ def main(argv=None):
     def fmt_name():
         return current_fmt().upper()
 
+    error_label = ttk.Label(footer, textvariable=save_error, foreground="#9F361D", wraplength=int(370 * scale))
+    def display_save_error(*_):
+        if save_error.get():
+            error_label.grid(row=3, column=0, columnspan=2)
+        else:
+            error_label.grid_remove()
+    save_error.trace_add("write", display_save_error)
+    profile_label = tk.StringVar()
+    ttk.Label(levels, textvariable=profile_label, style="Hint.TLabel").grid(
+        row=6, column=0, columnspan=2, sticky="w")
+    diagnostic = tk.StringVar()
+    advanced_btn = ttk.Button(levels, text="Advanced & diagnostics")
+    advanced_btn.grid(row=7, column=0, sticky="w", pady=(6, 0))
+    undo_btn = ttk.Button(levels, text="Undo measurement", state="disabled")
+    undo_btn.grid(row=7, column=1, sticky="e", pady=(6, 0))
+
+    def toggle_advanced():
+        if advanced.winfo_manager():
+            advanced.grid_remove()
+            advanced_btn.config(text="Advanced & diagnostics")
+        else:
+            advanced.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            advanced_btn.config(text="Hide advanced settings")
+            update_report()
+        fit_window()
+
+    advanced_btn.config(command=toggle_advanced)
+    ttk.Label(advanced, textvariable=diagnostic, wraplength=int(364 * scale)).grid(
+        row=2, column=0, columnspan=2, sticky="w")
+
+    def copy_report():
+        update_report()
+        root.clipboard_clear()
+        root.clipboard_append(diagnostic.get())
+        set_status("Diagnostics copied.")
+
+    ttk.Button(advanced, text="Copy report", command=copy_report).grid(row=3, column=0, sticky="w")
+    ttk.Button(advanced, text="Show device names", command=lambda: messagebox.showinfo(
+        APP_NAME, source_var.get() + "\n" + speaker_var.get(), parent=root)).grid(row=3, column=1, sticky="e")
+
     def api_state():
         job = streamer.calibration
-        calibration = job.snapshot() if job is not None else {"status": "idle"}
-        if calibration["status"] == "measured":
-            calibration = {"status": "running"}
+        calibration = job.snapshot() if job else {"status": "idle"}
+        if job:
+            calibration.update(job_id=job.job_id, phase=job.phase, apply=job.apply)
+            if calibration["status"] in ("measured", "applying"):
+                calibration["status"] = "running"
+        connected = bool(state["playing"] and not state["switch"] and not streamer.stop_event.is_set()
+                         and not streamer.error and not streamer.broadcaster.error and streamer.broadcaster.receiving())
+        phase = state["transition"] or "stopped"
+        if state["playing"]:
+            phase = "streaming" if connected else ("reconnecting" if state["last_client"] else "starting")
+        if streamer.error or streamer.broadcaster.error:
+            phase = "error"
         return {
-            "app": "SonosStream",
-            "calibration": calibration,
-            "can_calibrate": bool(state["playing"] and streamer.fmt.get("loopback")),
-            "playing": state["playing"],
-            "video_delay_enabled": shared["video_on"],
-            "video_delay_ms": shared["delay_ms"],
+            "app": "SonosStream", "version": "1.5", "phase": phase,
+            "session": streamer._ctrl.get("session"), "generation": streamer.broadcaster.gen,
+            "room": shared["room"], "format": shared["format"],
+            "calibration": calibration, "loopback": bool(streamer.fmt.get("loopback")),
+            "can_calibrate": bool(connected and streamer.fmt.get("loopback") and not (job and job.busy)
+                                  and not (streamer._calibration_worker and streamer._calibration_worker.is_alive())),
+            "playing": connected, "video_delay_enabled": shared["video_on"] and connected,
+            "video_delay_ms": shared["delay_ms"], "base_ms": shared["base_ms"], "offset_ms": shared["offset_ms"],
         }
 
-    def snap_delay(value):
-        value = min(max(float(value), 0.0), VIDEO_DELAY_MAX)
-        return round(round(value / 0.05) * 0.05, 2)
+    def chrome_status():
+        server = streamer.video_server
+        if not server:
+            return "Chrome sync unavailable" if state["playing"] else "Original video"
+        if not streamer.broadcaster.receiving() or not shared["video_on"] or not shared["delay_ms"]:
+            return "Chrome · Original video"
+        if time.monotonic() - server.last_api_hit >= 4:
+            return "Chrome · No recent extension report"
+        return {"rendering": "Chrome · Delayed video " + server.buffer_size,
+                "buffering": "Chrome · Buffering", "unsupported": "Chrome · Capture unavailable",
+                "idle": "Chrome · Original video"}[server.video_report]
+
+    def update_report():
+        stats = streamer.broadcaster.stats
+        info = api_state()
+        cfg = PRESET_CONFIGS[preset_state["preset"]]
+        model = "Analog bypass" if cfg.media_type == "none" else (
+            f"{cfg.label} | HP {cfg.hpf_hz:g} Hz | LP {cfg.lpf_hz:g} Hz | Wow {cfg.wow_pct:g}%")
+        diagnostic.set(f"{model}\nSonos Stream 1.5 | {info['phase']} | {fmt_name()} | {streamer.fmt.get('rate', '-')} Hz\n"
+                       f"Trims {stats['dropped_items']} | Drift drops {stats['drift_drops']} | "
+                       f"Last reconnect {state.get('reconnected', '-')}\n{chrome_status()} | "
+                       f"Measurement {info['calibration']['status']}")
 
     def show_delay(value):
+        item = current_profile(shared["format"])
+        ms = round(value * 1000)
         delay_var.set(value)
-        shared["delay_ms"] = round(value * 1000)
-        delay_label.config(text=f"{value:.2f} s")
+        measured = item.get("source") == "measured"
+        shared.update(delay_ms=ms, base_ms=item["base_ms"] if measured else None, offset_ms=item["offset_ms"])
+        delay_label.config(text=f"{ms} ms")
+        label = "Measured" if measured else "Base"
+        profile_label.set(f"{label} {item['base_ms']} ms   ·   Adjustment {item['offset_ms']:+d} ms")
+
+    def clear_undo():
+        state["undo"] = None
+        undo_btn.state(["disabled"])
 
     def apply_delay(value):
-        if state["playing"] and streamer.calibration is not None:
-            streamer.calibration.cancel("Calibration replaced by a manual delay adjustment.")
-        value = snap_delay(value)
-        shared["delay_ms"] = round(value * 1000)
-        delay_label.config(text=f"{value:.2f} s")
+        if state["switch"] or not video_on_var.get():
+            show_delay(shared["delay_ms"] / 1000)
+            return
+        if not active_room():
+            return
+        if state["playing"] and streamer.calibration and streamer.calibration.busy:
+            streamer.calibration.cancel("Manual delay selected.")
         fmt = shared["format"]
-        delays = delays_for_room()
-        if fmt in delays:
-            delays[fmt] = shared["delay_ms"]
-        else:
-            settings[f"video_delay_{fmt}"] = value
-        save_settings(settings)
+        ms = max(0, min(5000, round(value * 1000)))
+        item = current_profile(fmt)
+        item["offset_ms"] = ms - item["base_ms"]
+        if item["source"] == "default":
+            item["source"] = "manual"
+        stream_settings.store(settings, active_room(), fmt, item)
+        clear_undo()
+        show_delay(ms / 1000)
+        schedule_save()
+
+    def undo_measurement():
+        if state["undo"] and not (streamer.calibration and streamer.calibration.busy):
+            item, enabled = state["undo"]
+            stream_settings.store(settings, active_room(), shared["format"], item)
+            show_delay(delay_for(shared["format"]))
+            video_on_var.set(enabled)
+            clear_undo()
+            set_status("Previous delay restored.")
+
+    undo_btn.config(command=undo_measurement)
 
     def apply_calibration():
         job = streamer.calibration
-        if job is None:
+        if not job or job.snapshot()["status"] != "measured":
             return
-        result = job.snapshot()
-        if result["status"] != "measured":
+        if not streamer.broadcaster.receiving() or state["switch"]:
+            job.cancel("Speaker disconnected. Previous delay kept.")
             return
-        if not job.apply:
-            job.mark_applied()
+        ms = job.claim()
+        if ms is None:
             return
-        delay_ms = result["delay_ms"]
-        delays = delays_for_room()
-        delays[shared["format"]] = delay_ms
-        room_delays[active_room()] = delays
-        show_delay(delay_ms / 1000)
-        if not video_on_var.get():
+        if job.apply:
+            fmt = shared["format"]
+            state["undo"] = (current_profile(fmt), video_on_var.get())
+            undo_btn.state(["!disabled"])
+            stream_settings.store(settings, active_room(), fmt, {
+                "base_ms": ms, "offset_ms": 0, "source": "measured",
+                "date": datetime.now().isoformat(timespec="seconds")})
+            show_delay(ms / 1000)
             video_on_var.set(True)
-        else:
-            save_settings(settings)
+            flush_settings()
         job.mark_applied()
+
+    def measure():
+        job = streamer.calibration
+        if job and job.busy:
+            job.cancel("Measurement cancelled.")
+        elif messagebox.askokcancel("Measure delay", "Pause other audio. Place the Windows microphone near Sonos. "
+                                    "Three tones will play over about 20 seconds.", parent=root):
+            try:
+                if api_state()["can_calibrate"]:
+                    streamer.start_calibration(streamer.stop_event)
+                else:
+                    set_status("Wait for system audio to reach Sonos.")
+            except RuntimeError as exc:
+                set_status(str(exc))
+        update_controls()
+
+    def update_controls():
+        info = api_state()
+        job = info["calibration"]
+        busy = job["status"] == "running"
+        measure_btn.configure(text="Cancel" if busy else "Measure delay")
+        measure_btn.state(["!disabled"] if busy or info["can_calibrate"] else ["disabled"])
+        hint = chrome_status()
+        if busy:
+            hint = job["phase"] + " · Windows microphone"
+        elif job["status"] == "error":
+            hint = job["message"]
+        elif state["playing"] and not info["loopback"]:
+            hint += " · Measure requires system audio"
+        if ext_var.get() != hint:
+            ext_var.set(hint)
+            root.after_idle(fit_window)
+        if advanced.winfo_manager():
+            update_report()
 
     def on_delay_scale(*_):
         apply_delay(delay_var.get())
 
     def nudge_delay(step):
-        value = snap_delay(delay_var.get() + step)
-        delay_var.set(value)
-        apply_delay(value)
+        apply_delay(delay_var.get() + step)
 
     def on_video_toggle(*_):
+        if not video_on_var.get() and streamer.calibration and streamer.calibration.busy:
+            streamer.calibration.cancel("Video sync disabled.")
         shared["video_on"] = bool(video_on_var.get())
         settings["video_on"] = shared["video_on"]
-        save_settings(settings)
-        delay_scale.state(["!disabled"] if shared["video_on"] else ["disabled"])
+        schedule_save()
+        enabled = shared["video_on"] and active_room()
+        for widget in (delay_scale, *nudge.winfo_children()):
+            if widget is not measure_btn:
+                widget.state(["!disabled"] if enabled else ["disabled"])
 
     for text, step in (("−0.1 s", -0.1), ("−0.05 s", -0.05), ("+0.05 s", 0.05), ("+0.1 s", 0.1)):
         ttk.Button(nudge, text=text, width=6, style="Nudge.TButton", command=lambda s=step: nudge_delay(s)).pack(
             side="left", padx=(3, 0)
         )
 
+    measure_btn = ttk.Button(nudge, text="Measure delay", command=measure, state="disabled")
+    measure_btn.pack(side="right", padx=(8, 0))
     def save_format(fmt):
+        clear_undo()
         shared["format"] = fmt
         settings["format"] = fmt
-        save_settings(settings)
+        schedule_save()
         show_delay(delay_for(fmt))
 
     def on_fmt_change(*_):
@@ -1526,8 +1720,10 @@ def main(argv=None):
         pid = preset_ids[idx]
         preset_state["preset"] = pid
         preset_desc_var.set(PRESET_CONFIGS[pid].description)
+        if advanced.winfo_manager():
+            update_report()
         settings["preset"] = pid
-        save_settings(settings)
+        schedule_save()
 
     preset_box.bind("<<ComboboxSelected>>", on_preset_change)
 
@@ -1535,7 +1731,7 @@ def main(argv=None):
         val = bool(auto_resync_var.get())
         streamer.auto_resync = val
         settings["auto_resync"] = val
-        save_settings(settings)
+        schedule_save()
 
     auto_resync_var.trace_add("write", on_auto_resync_toggle)
 
@@ -1543,6 +1739,7 @@ def main(argv=None):
         if not state["playing"]:
             return
         session = streamer.stop_event
+        state["switch"] = True
         if streamer.calibration is not None:
             streamer.calibration.cancel("Calibration interrupted by a playback reset. Try again.")
         resync_btn.state(["disabled"])
@@ -1554,6 +1751,8 @@ def main(argv=None):
         def finished(ok, error):
             if not state["playing"] or session is not streamer.stop_event:
                 return
+            state["switch"] = False
+            state["confirmed"] = False
             resync_btn.state(["!disabled"])
             fmt_box.state(["!disabled", "readonly"])
             if not ok:
@@ -1562,7 +1761,7 @@ def main(argv=None):
                 return
             if fmt:
                 save_format(fmt)
-            set_status(f'Playing on "{speaker_var.get()}" ({fmt_name()}). Latency reset.')
+            set_status("Buffer reset. Waiting for audio delivery...")
 
         def work():
             try:
@@ -1582,7 +1781,8 @@ def main(argv=None):
 
             def update_status():
                 if state["playing"] and session is streamer.stop_event:
-                    set_status(f'Playing on "{speaker_var.get()}" ({target_fmt.upper()}). Auto-synced on pause.')
+                    state["confirmed"] = False
+                    set_status("Automatic reset. Waiting for audio delivery...")
 
             root.after(0, update_status)
 
@@ -1600,6 +1800,7 @@ def main(argv=None):
 
     # --- Sonos discovery
     def discover():
+        load_sources()
         state["discovering"] = True
         refresh_btn.state(["disabled"])
         play_btn.state(["disabled"])
@@ -1620,52 +1821,89 @@ def main(argv=None):
         refresh_btn.state(["!disabled"])
         play_btn.state(["!disabled"])
         state["speakers"] = found
-        names = [n for n, _ in found]
-        speaker_box["values"] = names
+        stream_settings.migrate(settings, found)
+        names = [name for name, _, _ in found]
+        labels = [name if names.count(name) == 1 else f"{name} ({uid[-8:]})" for name, _, uid in found]
+        speaker_box["values"] = labels
         if err or not found:
-            set_status("No Sonos speakers found. Make sure your PC is on the same Wi-Fi network and click Refresh.")
+            speaker_var.set("")
+            on_speaker_change()
+            play_btn.state(["disabled"])
+            set_status("No speakers found. Check Wi-Fi and select Refresh.")
             return
-        saved = settings.get("speaker")
-        speaker_box.current(names.index(saved) if saved in names else 0)
-        set_status("Ready. Select an audio source and a speaker, then click Play.")
+        selected = state["room_id"] or settings.get("speaker_id")
+        index = next((i for i, room in enumerate(found) if room[2] == selected), None)
+        if index is None:
+            saved = settings.get("speaker")
+            index = labels.index(saved) if saved in labels else 0
+        speaker_box.current(index)
+        set_status("Ready · Select Play to stream.")
         on_speaker_change()
+        schedule_save()
 
     def current_speaker_ip():
-        name = speaker_var.get()
-        for n, ip in state["speakers"]:
-            if n == name:
-                return ip
-        return None
+        index = speaker_box.current()
+        return state["speakers"][index][1] if 0 <= index < len(state["speakers"]) else None
 
-    def on_speaker_change(*_):
-        show_delay(delay_for(shared["format"]))
-        ip = current_speaker_ip()
-        if not ip:
+    volume_lock = threading.Lock()
+    def volume_result(seq, value, failed):
+        if seq != state["volume_seq"]:
             return
+        if value is not None:
+            vol_var.set(value)
+            vol_label.config(text=f"{value}%")
+        if failed:
+            set_status("Could not change volume. Check the speaker.")
 
-        def work():
+    def volume_request(ip, seq, value=None):
+        failed = False
+        with volume_lock:
+            if seq != state["volume_seq"]:
+                return
             try:
-                v = sonos_get_volume(ip)
-                root.after(0, lambda: (vol_var.set(v), vol_label.config(text=str(v))))
+                if value is not None:
+                    sonos_set_volume(ip, value)
+                    return
             except Exception:
-                pass
+                failed = True
+            try:
+                actual = sonos_get_volume(ip)
+            except Exception:
+                actual = None
+        root.after(0, volume_result, seq, actual, failed)
 
-        threading.Thread(target=work, daemon=True).start()
-
-    # --- volume
-    def on_volume(*_):
-        v = int(vol_var.get())
-        vol_label.config(text=str(v))
+    def invalidate_volume():
+        state["volume_seq"] += 1
         if state["vol_job"]:
             root.after_cancel(state["vol_job"])
+            state["vol_job"] = None
+        return state["volume_seq"]
+
+    def on_speaker_change(*_):
+        seq = invalidate_volume()
+        ip = current_speaker_ip()
+        state["room_id"] = state["speakers"][speaker_box.current()][2] if ip else ""
+        shared["room"] = speaker_var.get()
+        clear_undo()
+        show_delay(delay_for(shared["format"]))
+        on_video_toggle()
+        vol_label.config(text="--")
+        if ip:
+            threading.Thread(target=volume_request, args=(ip, seq), daemon=True).start()
+
+    def on_volume(*_):
+        value = int(vol_var.get())
+        vol_label.config(text=f"{value}%")
+        seq = invalidate_volume()
         ip = current_speaker_ip()
         if ip:
-            state["vol_job"] = root.after(
-                150,
-                lambda: threading.Thread(target=lambda: _safe(sonos_set_volume, ip, v), daemon=True).start(),
-            )
+            state["vol_job"] = root.after(150, lambda: threading.Thread(
+                target=volume_request, args=(ip, seq, value), daemon=True).start())
 
     def nudge_volume(step):
+        if vol_label.cget("text") == "--":
+            set_status("Wait for the speaker volume or use the slider.")
+            return
         v = min(max(int(round(vol_var.get())) + step, 0), 100)
         vol_var.set(v)
         on_volume()
@@ -1674,12 +1912,6 @@ def main(argv=None):
         ttk.Button(vol_nudge, text=text, width=4, style="Nudge.TButton", command=lambda s=step: nudge_volume(s)).pack(
             side="left", padx=(3, 0)
         )
-
-    def _safe(fn, *a):
-        try:
-            fn(*a)
-        except Exception:
-            pass
 
     # --- start / stop
     def toggle():
@@ -1732,14 +1964,14 @@ def main(argv=None):
             started_at=time.time(),
             last_client=0.0,
             warned=False,
-            dropped_shown=0.0,
+            confirmed=False, reconnected="-",
         )
         if state["closing"]:
             stop_playback()
             return
-        settings.update(source_label=source_label, speaker=room)
+        settings.update(source_label=source_label, speaker=room, speaker_id=active_room())
         show_delay(delay_for(shared["format"]))
-        save_settings(settings)
+        schedule_save()
         play_btn.config(text="Stop")
         play_btn.state(["!disabled"])
         resync_btn.state(["!disabled"])
@@ -1763,10 +1995,11 @@ def main(argv=None):
         set_status(f"Failed to start: {error}")
 
     def stop_playback(status="Stopped."):
-        state.update(playing=False, transition="stopping")
+        state.update(playing=False, transition="stopping", switch=False)
+        measure_btn.state(["disabled"])
         for widget in (play_btn, resync_btn, fmt_box):
             widget.state(["disabled"])
-        ext_var.set("Delay saved per stream format.")
+        ext_var.set("Original video · Start playback to sync.")
         set_status("Stopping...")
 
         def stopped():
@@ -1793,49 +2026,54 @@ def main(argv=None):
             stop_playback(err)
             return
         now = time.time()
-        if streamer.broadcaster.count() > 0:
+        if streamer.broadcaster.receiving():
+            if state["warned"]:
+                state["reconnected"] = datetime.now().strftime("%H:%M:%S")
             state["last_client"] = now
-            dropped = round(getattr(streamer.broadcaster, "dropped_s", 0.0), 1)
-            if state.get("warned") or dropped != state.get("dropped_shown", 0.0):
-                state["warned"] = False
-                state["dropped_shown"] = dropped
-                extra = f" Trimmed lag: {dropped:.1f} s." if dropped >= 0.1 else ""
-                set_status(f'Playing on "{speaker_var.get()}" ({fmt_name()}).{extra}')
-        elif not state.get("last_client"):
-            if now - state["started_at"] > 20:
-                state["warned"] = True
-                set_status(
-                    "Sonos is not pulling the stream. Windows Firewall is likely blocking it: "
-                    "allow Python in 'Allow an app through Windows Firewall' for Private networks."
-                )
-        elif now - state["last_client"] > 5:
+            if (state["warned"] or not state.get("confirmed")) and not state["switch"]:
+                set_status(f'Playing · {speaker_var.get()} · {fmt_name()}')
+                state.update(warned=False, confirmed=True)
+        elif not state["switch"]:
+            if streamer.calibration and streamer.calibration.busy:
+                streamer.calibration.cancel("Sonos disconnected. Previous delay kept.")
             state["warned"] = True
-            set_status("Sonos is reconnecting to the stream…")
-        if streamer.video_server is None:
-            ext_var.set("Chrome: video sync unavailable (local ports 8765-8768 are unavailable)")
-        elif streamer.calibration is not None and streamer.calibration.busy:
-            ext_var.set("Calibrating via the Windows microphone...")
-        elif streamer.last_api_hit and time.monotonic() - streamer.last_api_hit < 4:
-            ext_var.set("Chrome: extension connected")
-        else:
-            ext_var.set("Chrome: extension not responding (open a tab with video)")
+            if streamer.broadcaster.source_changed:
+                set_status("Sonos changed source. Select Stop to end this session.")
+            elif state["last_client"]:
+                set_status("Reconnecting · Video sync suspended")
+            elif now - state["started_at"] > 20:
+                set_status("No audio request from Sonos. Check Wi-Fi and Windows Firewall.")
+            else:
+                set_status("Waiting for Sonos to receive audio...")
         apply_calibration()
+        update_controls()
         root.after(2000, watchdog, session)
 
     def on_close():
+        flush_settings()
         state["closing"] = True
         if state["playing"]:
             stop_playback()
         elif state["transition"] is None:
             root.destroy()
 
+    for key, step in (("<Left>", -0.05), ("<Right>", 0.05), ("<Shift-Left>", -0.10), ("<Shift-Right>", 0.10)):
+        delay_scale.bind(key, lambda event, delta=step: (nudge_delay(delta), "break")[1])
+    for key, step in (("<Left>", -1), ("<Right>", 1), ("<Shift-Left>", -5), ("<Shift-Right>", 5)):
+        vol_scale.bind(key, lambda event, delta=step: (nudge_volume(delta), "break")[1])
+    root.bind_class("TButton", "<Return>", lambda event: event.widget.invoke())
     play_btn.config(command=toggle)
     refresh_btn.config(command=discover)
     speaker_box.bind("<<ComboboxSelected>>", on_speaker_change)
     vol_scale.config(command=on_volume)
+    def select_all_text(event):
+        event.widget.selection_range(0, "end")
+
+    for control in (source_box, speaker_box):
+        control.bind("<FocusIn>", select_all_text, add="+")
+        control.bind("<F1>", lambda event: messagebox.showinfo(APP_NAME, event.widget.get(), parent=root))
     root.protocol("WM_DELETE_WINDOW", on_close)
 
-    load_sources()
     discover()
     root.after_idle(fit_window)
     root.mainloop()

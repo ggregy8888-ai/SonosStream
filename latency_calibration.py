@@ -1,5 +1,6 @@
 """Acoustic calibration of the active Sonos audio stream."""
 
+import uuid
 import threading
 import time
 
@@ -45,6 +46,8 @@ class LatencyCalibration:
     """A session-scoped microphone recording and encoder probe sequence."""
 
     def __init__(self, sample_rate, stop, max_delay, *, apply=True):
+        self.job_id = uuid.uuid4().hex
+        self.phase = "Opening microphone"
         self._stop = stop
         self._max_delay = max_delay
         self.apply = apply
@@ -58,19 +61,26 @@ class LatencyCalibration:
 
     @property
     def busy(self):
-        return self._status["status"] in ("running", "measured")
+        return self._status["status"] in ("running", "measured", "applying")
 
     def snapshot(self):
         return self._status.copy()
 
     def cancel(self, message):
         with self._lock:
-            if self.busy:
+            if self._status["status"] in ("running", "measured"):
                 self._status = {"status": "error", "message": message}
+
+    def claim(self):
+        with self._lock:
+            if self._status["status"] != "measured" or self._stop.is_set():
+                return None
+            self._status = dict(self._status, status="applying")
+            return self._status["delay_ms"]
 
     def mark_applied(self):
         with self._lock:
-            if self._status["status"] == "measured":
+            if self._status["status"] in ("measured", "applying"):
                 self._status = dict(self._status, status="done")
 
     def mix(self, audio):
@@ -84,6 +94,7 @@ class LatencyCalibration:
                     return audio
                 self._probe = self._tones[len(self._sent_at)]
                 self._sent_at.append(now)
+                self.phase = f"Tone {len(self._sent_at)} of {PROBE_COUNT}"
                 self._next_probe = now + PROBE_SPACING_S
                 self._offset = 0
             count = min(len(audio), len(self._probe) - self._offset)
@@ -132,6 +143,7 @@ class LatencyCalibration:
                 return
         if self._stop.is_set() or not self.busy:
             return
+        self.phase = "Analyzing recording"
         delay_ms = estimate_delay(np.concatenate(blocks), rate, [ts - origin for ts in sent], self._max_delay)
         with self._lock:
             if not self._stop.is_set() and self._status["status"] == "running":

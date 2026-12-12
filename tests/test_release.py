@@ -1,0 +1,129 @@
+"""Release, settings and playback lifecycle regressions."""
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+from pathlib import Path
+import threading
+import time
+import urllib.request
+
+import pytest
+
+import setup_windows
+import stream_settings
+from latency_calibration import LatencyCalibration
+
+
+def desktop():
+    path = Path(__file__).resolve().parents[1] / "sonos_stream.pyw"
+    spec = spec_from_loader("desktop", SourceFileLoader("desktop", str(path)))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_delivery_expires_and_cannot_cross_generations():
+    bus = desktop().Broadcaster()
+    client, _ = bus.add()
+    assert not bus.receiving()
+    bus.last_delivery = (bus.gen, time.monotonic())
+    assert bus.receiving()
+    bus.source_changed = True
+    assert not bus.receiving()
+    bus.source_changed = False
+    bus.last_delivery = (bus.gen, time.monotonic() - 3.1)
+    assert not bus.receiving()
+    bus.last_delivery = (bus.gen, time.monotonic())
+    bus.flush_and_bump_gen()
+    assert not bus.receiving()
+    bus.last_delivery = (bus.gen, time.monotonic())
+    bus.remove(client)
+    assert not bus.receiving()
+
+
+def test_room_migration_preserves_ambiguous_names_and_separates_formats():
+    data = {"video_delay_wav": 2.5, "video_calibrations_ms": {"Room": {"wav": 1240}}}
+    rooms = [("Room", "192.0.2.1", "a"), ("Room", "192.0.2.2", "b")]
+    stream_settings.migrate(data, rooms)
+    assert stream_settings.profile(data, "b", "wav")["base_ms"] == 2500
+    assert "Room" in data["video_calibrations_ms"]
+    stream_settings.migrate(data, rooms[:1])
+    item = stream_settings.profile(data, "a", "wav")
+    assert item["base_ms"] == 1240
+    item["offset_ms"] += 50
+    stream_settings.store(data, "a", "wav", item)
+    assert stream_settings.profile(data, "a", "wav")["offset_ms"] == 50
+    assert stream_settings.profile(data, "b", "wav")["offset_ms"] == 0
+    assert stream_settings.profile(data, "a", "flac")["base_ms"] == 2000
+
+
+def test_atomic_write_and_malformed_settings(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    path.write_text("invalid")
+    assert stream_settings.load(path) == {}
+    path.write_text('{"preset": [], "video_delay": "bad", "profiles": 1}')
+    settings = stream_settings.load(path)
+    assert "preset" not in settings
+    assert stream_settings.profile(settings, "uid", "wav")["base_ms"] == 2000
+    original = path.read_bytes()
+    stream_settings.save(path, settings)
+    assert path.with_suffix(".before-v2.json").read_bytes() == original
+    good = path.read_bytes()
+    def fail(*args):
+        raise PermissionError
+    monkeypatch.setattr(stream_settings.os, "replace", fail)
+    with pytest.raises(PermissionError):
+        stream_settings.save(path, {"schema": 2, "format": "flac"})
+    assert path.read_bytes() == good
+
+
+def test_calibration_job_claim_and_cancel():
+    job = LatencyCalibration(48000, threading.Event(), 5)
+    job._status = {"status": "measured", "delay_ms": 1240}
+    job.cancel("Cancelled")
+    assert job.claim() is None
+    other = LatencyCalibration(48000, threading.Event(), 5)
+    assert other.job_id != job.job_id
+    other._status = {"status": "measured", "delay_ms": 1240}
+    assert other.claim() == 1240
+    assert other.claim() is None
+    other.mark_applied()
+    assert other.snapshot()["status"] == "done"
+
+
+def test_api_distinguishes_extension_from_diagnostics(monkeypatch):
+    app = desktop()
+    monkeypatch.setattr(app, "VIDEO_API_PORTS", (0,))
+    server = app.start_video_api(lambda: {"app": "SonosStream"})
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/state"
+        with urllib.request.urlopen(url, timeout=2) as reply:
+            assert json.load(reply)["app"] == "SonosStream"
+        assert server.last_api_hit == 0
+        request = urllib.request.Request(url, headers={"X-Sonos-Video": "rendering", "X-Sonos-Size": "640x360"})
+        with urllib.request.urlopen(request, timeout=2) as reply:
+            assert reply.status == 200
+        assert server.last_api_hit > 0 and server.buffer_size == "640x360"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_setup_rollback_after_shortcut_error(tmp_path, monkeypatch):
+    old, new = "release-" + "a" * 32, "release-" + "b" * 32
+    for name in (old, new):
+        folder = tmp_path / name / "chrome-extension"
+        folder.mkdir(parents=True)
+        (folder / "version").write_text(name)
+    calls = []
+    def shortcut(root, name):
+        calls.append(name)
+        if name == new:
+            raise OSError("shortcut unavailable")
+    monkeypatch.setattr(setup_windows, "shortcut", shortcut)
+    setup_windows.activate(tmp_path, old, None)
+    with pytest.raises(OSError):
+        setup_windows.activate(tmp_path, new, old)
+    assert calls == [old, new, old]
+    assert (tmp_path / "chrome-extension/version").read_text() == old
+    assert json.loads((tmp_path / "versions.json").read_text())["current"] == old

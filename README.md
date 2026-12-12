@@ -87,11 +87,17 @@ The vinyl presets schedule dust and pop events at nominal rates of 0.77, 2.35, a
 ## Installation
 
 ### Option A: One-Click Windows Setup
-1. Download/extract `SonosStream` to a permanent folder (e.g., `C:\SonosStream`).
-2. Double-click **`install.bat`**.
-   - If a working Python 3.10+ interpreter cannot be found, `install.bat` installs Python 3.12 via `winget` — close the window and run `install.bat` once more.
-3. Launch **Sonos Stream** from the Desktop shortcut.
-4. When Windows Firewall prompts on first run, allow Python on **Private networks**.
+
+1. Extract the download and close any running copy before starting `install.bat`. It locates Python 3.10+ or offers the Python 3.12 installation via winget. If prompted, reopen the installer after Python is installed.
+2. Setup builds an isolated Python environment under `%LOCALAPPDATA%\Programs\SonosStream`, checks dependencies and switches the desktop shortcut. The original download can then be moved. Launch **Sonos Stream** from the shortcut. Allow Python on private networks if Windows Firewall prompts.
+3. For an update, run setup from the new extracted download. One previous managed release is retained. Close the app before using `install.bat rollback` or `install.bat uninstall`. If you deleted the download, run the maintenance script from PowerShell with Python 3.10+:
+
+```powershell
+py -3 "$env:LOCALAPPDATA\Programs\SonosStream\setup_windows.py" rollback
+py -3 "$env:LOCALAPPDATA\Programs\SonosStream\setup_windows.py" uninstall
+```
+
+Choose one command. Uninstall asks for confirmation and preserves the system Python and user preferences in `%APPDATA%\SonosStream`. Remove the unpacked extension separately in Chrome. Rollback applies to managed releases only. For the original portable version, retain its folder and launch its Python script directly.
 
 ### Option B: Manual Python Setup (Python 3.10+)
 ```powershell
@@ -105,8 +111,9 @@ If the Python launcher cannot find the interpreter, substitute `python` for `py 
 ### Chrome Video Sync Extension (Optional)
 1. Open `chrome://extensions` in Google Chrome (or Edge/Brave).
 2. Enable **Developer mode** (top right).
-3. Click **Load unpacked** and select `SonosStream\chrome-extension`.
-4. Open any tab with a `<video>` element while Sonos Stream is playing; the status updates to `Chrome: extension connected`.
+3. For managed installs, remove any old portable extension and choose **Load unpacked** with `%LOCALAPPDATA%\Programs\SonosStream\chrome-extension`. Manual installs use the source checkout's `chrome-extension` folder.
+4. Start playback with a **System audio** source. The popup identifies the active room, stream format and video state. A delayed image is reported after the first frame is drawn. Zero delay, loss of the audio receiver and hidden tabs release the overlay.
+5. Use **Measure delay** in the extension or desktop window. Cancel from either window. **Undo measurement** restores the prior setting for the current room and format until another edit. The slider and automatic reset are in **Advanced & diagnostics**. Left/right arrows adjust volume by 1 or delay by 50 ms. Hold Shift for 5 or 100 ms. **Reset buffer** briefly reopens the audio stream.
 
 After an extension update, reload its card in `chrome://extensions`. The card shows the new version once Chrome has loaded it. Reload any video tabs to pick up the new content script. Increment the manifest version with every extension update.
 

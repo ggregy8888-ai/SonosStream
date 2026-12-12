@@ -30,13 +30,26 @@
   let videoFrameId = null;
   let generation = 0;          // invalidates stale callbacks after switching videos
   const broken = new WeakSet();
+  let sequence = 0;
+  let session = "";
+  let score = 0;
+  let unsupported = false;
+  let failures = 0;
+  let pendingPoll = false;
+  let pollStarted = 0;
+  let lastConfirmation = 0;
 
   // ---------- pick the largest active <video> element on the page
   function pickVideo() {
     let best = null;
     let bestArea = 0;
+    unsupported = false;
     for (const v of document.querySelectorAll("video")) {
-      if (broken.has(v) || v.readyState < 2) continue;
+      if (broken.has(v) || v.mediaKeys || !v.requestVideoFrameCallback) {
+        unsupported = true;
+        continue;
+      }
+      if (v.readyState < 2 || v.seeking) continue;
       const r = v.getBoundingClientRect();
       const area = r.width * r.height * (v.paused ? 0.5 : 1);
       if (area > bestArea) {
@@ -44,11 +57,21 @@
         bestArea = area;
       }
     }
-    return bestArea > 40000 ? best : null;
+    score = bestArea > 40000 ? bestArea : 0;
+    return score ? best : null;
   }
 
   // ---------- canvas overlay over the video element
+  function resetVideo() {
+    detach();
+    tick();
+  }
+
   function attach(v) {
+    v.addEventListener("seeking", resetVideo);
+    v.addEventListener("emptied", resetVideo);
+    v.addEventListener("loadstart", resetVideo);
+    failures = 0;
     video = v;
     generation++;
     canvas = document.createElement("canvas");
@@ -96,6 +119,12 @@
 
   function detach() {
     generation++;
+    if (video) {
+      video.removeEventListener("seeking", resetVideo);
+      video.removeEventListener("emptied", resetVideo);
+      video.removeEventListener("loadstart", resetVideo);
+    }
+    clearTimeout(badgeTimer);
     if (rafId !== null) cancelAnimationFrame(rafId);
     if (videoFrameId !== null) video.cancelVideoFrameCallback(videoFrameId);
     rafId = videoFrameId = null;
@@ -199,6 +228,7 @@
           return;
         }
         // The pending reservation stays charged until finally runs.
+        failures = 0;
         const actualBytes = bmp.width * bmp.height * 4;
         if (bufferedBytes + pendingBytes - bytes + actualBytes > MEMORY_BUDGET_BYTES) {
           bmp.close();
@@ -210,7 +240,7 @@
         bufferedBytes += actualBytes;
       })
       .catch((e) => {
-        if (e && e.name === "SecurityError" && gen === generation) {
+        if (gen === generation && (e?.name === "SecurityError" || ++failures >= 3)) {
           broken.add(v);
           detach();
         }
@@ -239,7 +269,13 @@
       canvas.width = bmp.width;
       canvas.height = bmp.height;
     }
-    ctx.drawImage(bmp, 0, 0);
+    try {
+      ctx.drawImage(bmp, 0, 0);
+    } catch {
+      broken.add(video);
+      detach();
+      return;
+    }
     if (canvas.style.visibility === "hidden") canvas.style.visibility = "visible";
     lastDrawnTime = t;
     discardFrames(idx + 1);
@@ -247,42 +283,58 @@
 
   // ---------- sync with the Sonos Stream desktop app
   async function poll() {
-    let st = null;
+    const ticket = ++sequence;
+    const candidate = pickVideo();
+    const drawn = canvas && video === candidate && lastDrawnTime !== -Infinity;
+    const mode = drawn ? "rendering" : video ? "buffering" : unsupported && !candidate ? "unsupported" : "idle";
+    pendingPoll = true;
+    pollStarted = performance.now();
+    let st;
     try {
-      st = await chrome.runtime.sendMessage({ type: "sonos-state" });
-    } catch (e) {
-      st = null; // extension was reloaded; page recovers automatically on reload
+      st = await chrome.runtime.sendMessage({type: "sonos-state", score, mode,
+        size: drawn ? canvas.width + "x" + canvas.height : ""});
+    } catch {
+      st = null;
     }
+    if (ticket !== sequence) return;
+    pendingPoll = false;
     if (document.hidden) return;
-    const on = !!(st && st.playing && st.video_delay_enabled);
-    if (st && Number.isFinite(st.video_delay_ms)) {
-      const nextDelay = Math.max(0, Math.min(5000, st.video_delay_ms));
-      if (nextDelay !== delayMs) {
-        delayMs = nextDelay;
-        if (enabled) showBadge();
-      }
-    }
-    if (on !== enabled) {
-      enabled = on;
-      if (!on) detach();
+    const next = Math.min(5000, Math.max(0, st?.video_delay_ms || 0));
+    const key = st?.session + "/" + st?.generation;
+    enabled = !!(st?.playing && st.video_delay_enabled && st.selected !== false && next > 0);
+    if (!enabled || key !== session || video !== candidate || next !== delayMs) {
+      if (video) detach();
+      session = key;
+      delayMs = next;
     }
     if (enabled) {
-      const v = pickVideo();
-      if (v !== video) {
-        detach();
-        if (v) attach(v);
+      lastConfirmation = performance.now();
+      if (!video && candidate?.isConnected && !candidate.seeking) {
+        try {
+          attach(candidate);
+        } catch {
+          broken.add(candidate);
+          detach();
+        }
       }
     }
   }
 
   function tick() {
-    // poll the desktop app only when a <video> element exists or delay is active
-    if (!document.hidden && (enabled || document.querySelector("video"))) poll();
+    if (document.hidden) return;
+    const now = performance.now();
+    if ((video && now - lastConfirmation >= 2400) || (pendingPoll && now - pollStarted >= 2400)) {
+      sequence++;
+      pendingPoll = enabled = false;
+      detach();
+    }
+    if (!pendingPoll && (enabled || document.querySelector("video"))) poll();
   }
   document.addEventListener("fullscreenchange", syncFullscreen);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      enabled = false;
+      sequence++;
+      pendingPoll = enabled = false;
       detach();
     } else {
       tick();
