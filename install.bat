@@ -24,8 +24,8 @@ if not defined SONOS_STREAM_PYTHON (
     exit /b 0
 )
 
-echo Installing Sonos Stream for this Windows user...
-"%SONOS_STREAM_PYTHON%" "%~dp0setup_windows.py" %*
+echo Checking Sonos Stream for this Windows user...
+"%SONOS_STREAM_PYTHON%" "%~dp0setup_windows.py" --interactive %*
 set "SETUP_RESULT=%errorlevel%"
-pause
+if not "%SETUP_RESULT%"=="0" pause
 exit /b %SETUP_RESULT%

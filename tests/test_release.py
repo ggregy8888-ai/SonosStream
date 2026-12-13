@@ -127,3 +127,41 @@ def test_setup_rollback_after_shortcut_error(tmp_path, monkeypatch):
     assert calls == [old, new, old]
     assert (tmp_path / "chrome-extension/version").read_text() == old
     assert json.loads((tmp_path / "versions.json").read_text())["current"] == old
+
+def test_repeat_setup_preserves_rollback(tmp_path, monkeypatch):
+    import shutil
+    current, previous = "release-" + "c" * 32, "release-" + "b" * 32
+    folder = tmp_path / current
+    (folder / "env/Scripts").mkdir(parents=True)
+    (folder / "env/Scripts/pythonw.exe").touch()
+    for filename in setup_windows.FILES:
+        shutil.copy2(setup_windows.SOURCE / filename, folder / filename)
+    for base in (folder, tmp_path):
+        shutil.copytree(setup_windows.SOURCE / "chrome-extension", base / "chrome-extension")
+    manifest = tmp_path / "versions.json"
+    original = json.dumps(dict(current=current, previous=previous))
+    manifest.write_text(original)
+    calls = []
+    monkeypatch.setattr(setup_windows, "verify", lambda path: calls.append(path))
+    monkeypatch.setattr(setup_windows, "shortcut", lambda root, name: calls.append(name))
+    monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path)
+    monkeypatch.setattr(setup_windows, "prepare", lambda path: pytest.fail("unexpected rebuild"))
+    setup_windows.install(tmp_path, "install")
+    assert calls == [folder, current]
+    assert manifest.read_text() == original
+    (tmp_path / "chrome-extension/manifest.json").unlink()
+    assert not setup_windows.matches_download(tmp_path, folder)
+
+
+def test_shortcuts_and_launch(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
+    monkeypatch.setattr(setup_windows, "update_link", lambda root, name, path, stamp: calls.append(path))
+    setup_windows.shortcut(tmp_path, "release")
+    assert calls == [tmp_path / str(code) / "Sonos Stream.lnk" for code in (16, 2)]
+    answers = iter(["2", "1"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr(setup_windows.subprocess, "Popen", lambda cmd, **kwargs: calls.append(cmd))
+    setup_windows.finish(tmp_path, "release", True)
+    assert calls[2] == ["explorer.exe", "/select," + str(calls[0])]
+    assert calls[3] == [tmp_path / "release/env/Scripts/pythonw.exe", tmp_path / "release/sonos_stream.pyw"]

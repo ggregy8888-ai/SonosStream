@@ -1,7 +1,8 @@
 SONOS STREAM 1.5 | WINDOWS QUICK START
 
 1. Extract the ZIP, close the app and run install.bat. If setup installs
-   Python first, run install.bat again. Launch from the desktop shortcut.
+   Python first, run install.bat again. Press 1 to launch or 2 to find
+   the desktop shortcut. Sonos Stream is also in the Start menu.
 2. Keep the PC and Sonos on the same network. Select System audio, the
    room and WAV, then press Play. FLAC and MP3 are also available.
 3. For optional video sync, open chrome://extensions in Developer mode.
@@ -26,6 +27,9 @@ Managed installs run from %LOCALAPPDATA%\Programs\SonosStream.
 After switching the shortcut and extension, you can move the download.
 Portable installs still depend on the source folder.
 
+Run setup again to refresh shortcuts without reinstalling a healthy,
+unchanged copy. Setup errors are logged in the installed folder (setup.log).
+install.bat repair     Rebuild from the extracted download.
 install.bat rollback   Restore the previous managed installation.
 install.bat uninstall  Remove the app after confirmation. Settings remain.
 Remove the unpacked extension separately in Chrome.

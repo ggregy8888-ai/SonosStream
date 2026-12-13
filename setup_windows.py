@@ -1,6 +1,7 @@
 """Per-user Windows installer. Keeps one working release for rollback."""
 import argparse
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -14,11 +15,11 @@ FILES = ("setup_windows.py", "sonos_stream.pyw", "analog_presets.py", "analog_ar
          "latency_calibration.py", "measure_latency.py", "measure_latency.bat", "check_rates.py",
          "requirements.txt", "README.md", "README.txt", "LICENSE", "ANALOG_MODEL.md")
 
-def desktop_path():
+def shell_folder(csidl):
     import ctypes
     path = ctypes.create_unicode_buffer(260)
-    # CSIDL_DESKTOPDIRECTORY resolves redirected desktops too.
-    ctypes.OleDLL("shell32").SHGetFolderPathW(None, 0x10, None, 0, path)
+    # Resolve redirected folders, including OneDrive.
+    ctypes.OleDLL("shell32").SHGetFolderPathW(None, csidl, None, 0, path)
     return Path(path.value)
 
 
@@ -36,10 +37,14 @@ def make_link(folder, path):
 
 
 def shortcut(root, name):
+    for csidl, filename in ((0x10, "shortcut.sha256"), (0x02, "start-menu.sha256")):
+        path = shell_folder(csidl) / "Sonos Stream.lnk"
+        update_link(root, name, path, root / filename)
+
+
+def update_link(root, name, path, stamp):
     import hashlib
 
-    path = desktop_path() / "Sonos Stream.lnk"
-    stamp = root / "shortcut.sha256"
     if not name:
         if path.exists() and stamp.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == stamp.read_text():
             path.unlink()
@@ -49,13 +54,46 @@ def shortcut(root, name):
     temp = path.with_name(f"Sonos-{uuid.uuid4().hex}.lnk")
     try:
         # The managed environment includes the Unicode ShellLink bindings.
-        subprocess.run([folder / "env/Scripts/python.exe", "-B", "-c",
+        run_checked([folder / "env/Scripts/python.exe", "-B", "-c",
                         "from setup_windows import make_link, Path, sys; "
-                        "make_link(Path.cwd(), Path(sys.argv[1]))", temp], cwd=folder, check=True)
+                        "make_link(Path.cwd(), Path(sys.argv[1]))", temp], folder)
         stamp.write_text(hashlib.sha256(temp.read_bytes()).hexdigest())
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def run_checked(command, folder):
+    try:
+        subprocess.run(command, cwd=folder, check=True, stderr=subprocess.PIPE, text=True, errors="replace")
+    except subprocess.CalledProcessError as exc:
+        logging.error("%s", exc.stderr)
+        print(exc.stderr, file=sys.stderr)
+        raise
+
+
+def matches_download(root, folder):
+    try:
+        if not (folder / "env/Scripts/pythonw.exe").is_file():
+            return False
+        for filename in FILES:
+            if (SOURCE / filename).read_bytes() != (folder / filename).read_bytes():
+                return False
+        for path in (SOURCE / "chrome-extension").rglob("*"):
+            if path.is_file():
+                relative = path.relative_to(SOURCE)
+                data = path.read_bytes()
+                if any((base / relative).read_bytes() != data for base in (folder, root)):
+                    return False
+        return (SOURCE / "chrome-extension/manifest.json").is_file()
+    except OSError:
+        return False
+
+
+def verify(folder):
+    run_checked([folder / "env/Scripts/python.exe", "-B", "-c",
+                 "import soco,soundcard,lameenc,soundfile,tkinter,runpy,pythoncom,scipy; "
+                 "from win32com.shell import shell; runpy.run_path('sonos_stream.pyw')"], folder)
 
 
 def prepare(folder):
@@ -65,9 +103,9 @@ def prepare(folder):
     shutil.copytree(SOURCE / "chrome-extension", folder / "chrome-extension")
     venv.create(folder / "env", with_pip=True)
     python = folder / "env/Scripts/python.exe"
-    subprocess.run([python, "-m", "pip", "install", "--disable-pip-version-check", "-r", "requirements.txt", "pywin32"], cwd=folder, check=True)
-    subprocess.run([python, "-c", "import soco,soundcard,lameenc,soundfile,tkinter,runpy; "
-                    "runpy.run_path('sonos_stream.pyw')"], cwd=folder, check=True)
+    run_checked([python, "-m", "pip", "install", "--disable-pip-version-check",
+                 "-r", "requirements.txt", "pywin32"], folder)
+    verify(folder)
 
 
 def valid_release(name):
@@ -108,7 +146,32 @@ def activate(root, name, previous):
         temp.unlink(missing_ok=True)
 
 
-def install(root, action):
+def finish(root, name, interactive, changed=True):
+    folder = root / name
+    desktop = shell_folder(0x10) / "Sonos Stream.lnk"
+    print("Sonos Stream is ready. Find it in the Start menu or on your desktop.")
+    print("Desktop shortcut:", desktop)
+    print("Installation:", root)
+    if changed:
+        print("Optional Chrome sync: open chrome://extensions and Load unpacked from:")
+        print(root / "chrome-extension")
+        print("Updates: click Reload on Sonos Stream and refresh video tabs.")
+    if interactive:
+        while True:
+            try:
+                choice = input("[1] Launch Sonos Stream  [2] Show desktop shortcut  [Enter] Exit: ").strip()
+            except EOFError:
+                return
+            if not choice:
+                return
+            if choice == "1":
+                subprocess.Popen([folder / "env/Scripts/pythonw.exe", folder / "sonos_stream.pyw"], cwd=folder)
+                return
+            if choice == "2":
+                subprocess.Popen(["explorer.exe", "/select," + str(desktop)])
+
+
+def install(root, action, interactive=False):
     manifest = root / "versions.json"
     versions = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
     current, previous = versions.get("current"), versions.get("previous")
@@ -129,7 +192,19 @@ def install(root, action):
         (root / "setup_windows.py").unlink(missing_ok=True)
         print("Remove Sonos Stream from chrome://extensions. Settings remain in %APPDATA%\\SonosStream.")
         return
-    if action == "install":
+    if action in ("install", "repair"):
+        if SOURCE == root:
+            raise ValueError("Run install.bat from the extracted download to install or repair.")
+        if action == "install" and current and matches_download(root, root / current):
+            print("Checking the existing installation...")
+            try:
+                verify(root / current)
+            except (OSError, subprocess.CalledProcessError):
+                print("Verification failed. Rebuilding the application environment...")
+            else:
+                shortcut(root, current)
+                print("Already installed. Shortcuts refreshed. No packages installed.")
+                return finish(root, current, interactive, changed=False)
         # The maintenance entry point survives deletion of the downloaded archive.
         maintenance = root / "setup_windows.py"
         if SOURCE != root:
@@ -150,31 +225,35 @@ def install(root, action):
             raise
         if previous:
             shutil.rmtree(root / previous, ignore_errors=True)
-    print("Maintenance: py -3", root / "setup_windows.py", "rollback or uninstall")
-    print("Desktop shortcut ready. Open chrome://extensions.")
-    print("First install or migration: remove the old unpacked copy and Load unpacked from:")
-    print(root / "chrome-extension")
-    print("Updates: click Reload on Sonos Stream and refresh video tabs.")
+    finish(root, previous if action == "rollback" else name, interactive)
 
 
 def main():
     import msvcrt
     sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("install", "rollback", "uninstall"), default="install", nargs="?")
+    parser.add_argument("action", choices=("install", "repair", "rollback", "uninstall"), default="install", nargs="?")
+    parser.add_argument("--interactive", action="store_true")
     args = parser.parse_args()
     root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "SonosStream"
     root.mkdir(parents=True, exist_ok=True)
+    log = root / "setup.log"
+    logging.basicConfig(filename=log, encoding="utf-8", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    print("Setup log:", log)
+    logging.info("Starting %s", args.action)
     with (root / "setup.lock").open("a+b") as lock:
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        install(root, args.action)
+        install(root, args.action, args.interactive)
+        logging.info("Finished %s", args.action)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
+        logging.exception("Setup failed")
         message = f"Setup process exited with {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else str(exc)
         print(f"Setup failed: {message}", file=sys.stderr)
         raise SystemExit(1)

@@ -24,10 +24,12 @@ Version numbers follow the bundled extension. The first public commit includes e
 ## Installation
 
 1. Extract the ZIP, close Sonos Stream and run **`install.bat`**. It uses Python 3.10+ or tries to install Python 3.12 via winget. If prompted, run setup again after Python finishes installing.
-2. Launch **Sonos Stream** from the desktop shortcut. The PC and speaker need to be on the same local network. If Windows Firewall prompts, allow Python on your trusted private network.
+2. Press **1** to launch **Sonos Stream** or **2** to locate the desktop shortcut. You can also launch it from the Start menu. The PC and speaker need to be on the same local network. If Windows Firewall prompts, allow Python on your trusted private network.
 3. Choose the **System audio** device your applications use, a Sonos room and **WAV**. Press **Play**. For audio alone, setup is complete.
 
 **Updating from a portable copy?** Run `install.bat` once to move to a managed installation under `%LOCALAPPDATA%\Programs\SonosStream`. The shortcut now points there. If you use Chrome, switch the extension to the installed folder below before moving or deleting the download. Keeping the portable setup is also possible. Its shortcut depends on the original folder.
+
+**Running setup again** checks the existing installation and refreshes both shortcuts. If the files match and verification passes, setup skips package installation and keeps your rollback version. To force a rebuild, close the app and run `install.bat repair` from the extracted download. Check `%LOCALAPPDATA%\Programs\SonosStream\setup.log` for installer errors.
 
 **Future updates:** Close the app and run `install.bat` from the new download. Setup keeps one previous managed installation. User settings stay under `%APPDATA%\SonosStream`. The app backs up older settings before migrating them and saves changes via a temporary file.
 
