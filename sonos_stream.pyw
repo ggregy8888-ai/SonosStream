@@ -42,25 +42,26 @@ BITRATE_KBPS = 320
 SEND_BUFFER_BYTES = 8 * 1024   # small Windows socket buffer so lag cannot hide inside it
 SILENCE_TIMEOUT = 0.025        # 25 ms instead of 250 ms prevents buffer jumps on pauses
 
+# Send immediately. Allow short network stalls to clear before discarding
+# stale audio, regardless of the encoder or its packet size.
+MAX_BACKLOG_S = 1.0
+
 # Stream formats: WAV (lowest latency), 24-bit FLAC, MP3 320 kbps
 FORMATS = {
     "wav": {
         "label": "WAV 16-bit · lowest latency",
         "path": "/stream.wav",
         "mime": "audio/wav",
-        "backlog_s": 0.12,
     },
     "flac": {
         "label": "FLAC 24-bit · lossless, ~3.5 s",
         "path": "/stream.flac",
         "mime": "audio/flac",
-        "backlog_s": 0.25,
     },
     "mp3": {
         "label": "MP3 320 kbps · weak Wi-Fi, ~4 s",
         "path": "/stream.mp3",
         "mime": "audio/mpeg",
-        "backlog_s": 0.25,
     },
 }
 DEFAULT_FORMAT = "wav"
@@ -327,7 +328,6 @@ class StreamHandler(BaseHTTPRequestHandler):
                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
             except OSError:
                 pass
-            backlog_limit = fmt["backlog_s"]
             if preamble:
                 self.wfile.write(preamble)
             while not server.stopping.is_set() and b.gen == my_gen:
@@ -337,9 +337,9 @@ class StreamHandler(BaseHTTPRequestHandler):
                     continue
                 if b.gen != my_gen or server.stopping.is_set():
                     break
-                if time.monotonic() - ts > backlog_limit:
+                if time.monotonic() - ts > MAX_BACKLOG_S:
                     ts_first = ts
-                    while data is not None and time.monotonic() - ts > backlog_limit:
+                    while data is not None and time.monotonic() - ts > MAX_BACKLOG_S:
                         try:
                             ts, data = q.get_nowait()
                         except queue.Empty:
@@ -354,7 +354,12 @@ class StreamHandler(BaseHTTPRequestHandler):
                 b.last_delivery = (my_gen, time.monotonic())
                 b.stats["sent_bytes"] += len(data)
         except (ConnectionError, OSError) as e:
-            LOG.write(f"client {self.client_address[1]} disconnected: {type(e).__name__}")
+            code = getattr(e, "winerror", None) or e.errno
+            LOG.write(
+                f"client {self.client_address[1]} disconnected: {type(e).__name__} "
+                f"code={code}, queue={q.qsize()}, stop={server.stopping.is_set()}, "
+                f"generation={my_gen}/{b.gen}"
+            )
         finally:
             server.broadcaster.remove(q)
             LOG.write(f"client {self.client_address[1]} closed")
@@ -977,7 +982,8 @@ class AudioStreamer:
                         broadcaster.ready.set()
 
             LOG.open()
-            LOG.write(f"START format={self.out_fmt} source={source_id} port={self.port} speaker={speaker_ip}")
+            LOG.write(f"START format={self.out_fmt} source={source_id} port={self.port} "
+                      f"speaker={speaker_ip} backlog={MAX_BACKLOG_S}s auto_resync={self.auto_resync}")
             self._workers = [
                 threading.Thread(target=run_capture, daemon=True),
                 threading.Thread(
@@ -1218,9 +1224,10 @@ def owns_sonos_stream(coordinator, stream_uris):
 def sonos_stop(coordinator, stream_uris):
     if owns_sonos_stream(coordinator, stream_uris):
         try:
+            LOG.write("Sending Stop to Sonos for the current stream")
             coordinator.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.write(f"Sonos Stop failed: {exc}")
 
 
 def sonos_get_volume(speaker_ip):

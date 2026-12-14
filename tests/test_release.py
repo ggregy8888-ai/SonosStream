@@ -165,3 +165,33 @@ def test_shortcuts_and_launch(tmp_path, monkeypatch):
     setup_windows.finish(tmp_path, "release", True)
     assert calls[2] == ["explorer.exe", "/select," + str(calls[0])]
     assert calls[3] == [tmp_path / "release/env/Scripts/pythonw.exe", tmp_path / "release/sonos_stream.pyw"]
+
+
+@pytest.mark.parametrize("fmt", ["wav", "flac", "mp3"])
+@pytest.mark.parametrize("age", [0.35, 0.75, 1.5])
+def test_http_backlog_preserves_short_stalls_and_limits_stale_audio(fmt, age):
+    app = desktop()
+    broadcaster = app.Broadcaster()
+    broadcaster.reset(fmt=fmt)
+    stopping = threading.Event()
+    add_client = broadcaster.add
+
+    def add_with_backlog():
+        chunks, generation = add_client()
+        now = time.monotonic()
+        chunks.put((now - age, b"first"))
+        chunks.put((now, b"second"))
+        return chunks, generation
+
+    broadcaster.add = add_with_backlog
+    server = app.start_http_server(broadcaster, stopping)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}" + app.FORMATS[fmt]["path"]
+        with urllib.request.urlopen(url, timeout=2) as reply:
+            expected = b"firstsecond" if age < 1 else b"second"
+            assert reply.read(len(expected)) == expected
+            assert broadcaster.stats["dropped_items"] == int(age > 1)
+    finally:
+        stopping.set()
+        server.shutdown()
+        server.server_close()
