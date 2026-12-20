@@ -1,16 +1,19 @@
 // Delays the video picture on web pages so lip-sync matches Sonos Wi-Fi audio.
-// Audio stays untouched (routed by Windows and streamed by Sonos Stream).
+// Audio stays untouched (routed by Windows and streamed by Sonos Stream Fixed 1.6.0).
 // A transparent overlay canvas displays video frames captured N ms earlier.
 (() => {
   if (window.__sonosStreamDelay) return;
   window.__sonosStreamDelay = true;
 
-  // Capture EVERY video frame at its native cadence (30/60 fps) and render it
-  // exactly delayMs after the browser's scheduled presentation timestamp.
+  // Capture every video frame at its native cadence, including low/VFR video,
+  // and render it after the browser's scheduled presentation timestamp plus delayMs.
   const MAX_WIDTH = 1920;
   const MEMORY_BUDGET_BYTES = 128 * 1024 * 1024;
   const MAX_PENDING_CAPTURES = 4;
   const RETENTION_MARGIN_MS = 500;
+  const FRAME_INTERVAL_SAMPLES = 5;
+  const MAX_FRAME_INTERVAL_MS = 2000;
+  const OVERLAY_RELEASE_MARGIN_MS = 250;
 
   let enabled = false;
   let delayMs = 2000;
@@ -24,11 +27,17 @@
   let pendingBytes = 0;
   let pendingCaptures = 0;
   let lastDrawnTime = -Infinity;
-  let frameInterval = 1000 / 30;  // estimated frame duration, refined dynamically from video metadata
-  let lastFrameTime = 0;
+  let frameInterval = 1000 / 30;  // median of recent frame durations, refined dynamically
+  const frameIntervals = [];
+  let lastFrameTime = null;
+  let lastCaptureAt = 0;
+  let releaseTimer = null;
+  let releaseDue = Infinity;
+  let overlayReleased = false;
   let rafId = null;
   let videoFrameId = null;
   let generation = 0;          // invalidates stale callbacks after switching videos
+  let captureEpoch = 0;        // invalidates pending bitmaps across overlay releases
   const broken = new WeakSet();
   let sequence = 0;
   let session = "";
@@ -39,6 +48,7 @@
   let pollStarted = 0;
   let lastConfirmation = 0;
   let appliedDelay = 0;
+  let drawDelay = null;
 
   // ---------- pick the largest active <video> element on the page
   function pickVideo() {
@@ -77,6 +87,10 @@
     v.addEventListener("seeking", resetVideo);
     v.addEventListener("emptied", resetVideo);
     v.addEventListener("loadstart", resetVideo);
+    v.addEventListener("pause", onPlaybackInterrupt);
+    v.addEventListener("stalled", onPlaybackInterrupt);
+    v.addEventListener("ended", onPlaybackInterrupt);
+    v.addEventListener("playing", onPlaybackResume);
     failures = 0;
     video = v;
     generation++;
@@ -117,7 +131,11 @@
     const onFrame = (now, meta) => {
       if (gen !== generation || !enabled) return;
       videoFrameId = v.requestVideoFrameCallback(onFrame);
-      capture(v, gen, (meta && meta.expectedDisplayTime) || now);
+      if (v.paused || v.ended) {
+        scheduleRelease(v);
+        return;
+      }
+      capture(v, gen, meta?.expectedDisplayTime ?? now);
     };
     videoFrameId = v.requestVideoFrameCallback(onFrame);
     rafId = requestAnimationFrame(render);
@@ -126,23 +144,93 @@
 
   function detach() {
     generation++;
+    captureEpoch++;
     if (video) {
       video.removeEventListener("seeking", resetVideo);
       video.removeEventListener("emptied", resetVideo);
       video.removeEventListener("loadstart", resetVideo);
+      video.removeEventListener("pause", onPlaybackInterrupt);
+      video.removeEventListener("stalled", onPlaybackInterrupt);
+      video.removeEventListener("ended", onPlaybackInterrupt);
+      video.removeEventListener("playing", onPlaybackResume);
     }
     clearTimeout(badgeTimer);
+    clearRelease();
     if (rafId !== null) cancelAnimationFrame(rafId);
     if (videoFrameId !== null) video.cancelVideoFrameCallback(videoFrameId);
     rafId = videoFrameId = null;
     discardFrames(frames.length);
     lastDrawnTime = -Infinity;
     appliedDelay = 0;
-    lastFrameTime = 0;
+    drawDelay = null;
+    lastFrameTime = null;
+    lastCaptureAt = 0;
+    frameIntervals.length = 0;
     frameInterval = 1000 / 30;
+    overlayReleased = false;
     if (canvas) canvas.remove();
     if (badge) badge.remove();
     canvas = ctx = badge = video = null;
+  }
+
+  function clearRelease() {
+    if (releaseTimer !== null) clearTimeout(releaseTimer);
+    releaseTimer = null;
+    releaseDue = Infinity;
+  }
+
+  function releaseOverlay() {
+    if (!video || !canvas) return;
+    clearRelease();
+    overlayReleased = true;
+    captureEpoch++;
+    canvas.style.visibility = "hidden";
+    appliedDelay = 0;
+    drawDelay = null;
+    lastDrawnTime = -Infinity;
+    lastFrameTime = null;
+    lastCaptureAt = 0;
+    discardFrames(frames.length);
+  }
+
+  function scheduleRelease(v) {
+    if (!v || v !== video || !canvas || releaseTimer !== null || overlayReleased) return;
+    const now = performance.now();
+    const capturedAt = lastCaptureAt;
+    const hold = capturedAt ? Math.max(0,
+      capturedAt + delayMs + Math.max(OVERLAY_RELEASE_MARGIN_MS, frameInterval) + OVERLAY_RELEASE_MARGIN_MS - now
+    ) : 0;
+    releaseDue = now + hold;
+    releaseTimer = setTimeout(() => {
+      releaseTimer = null;
+      if (video === v && lastCaptureAt === capturedAt) releaseOverlay();
+    }, hold);
+  }
+
+  function onPlaybackInterrupt() {
+    if (video) scheduleRelease(video);
+  }
+
+  function onPlaybackResume() {
+    if (!video) return;
+    clearRelease();
+    overlayReleased = false;
+    lastConfirmation = performance.now();
+  }
+
+  function overlayFresh(now) {
+    if (!video || !canvas || overlayReleased) return false;
+    if (releaseDue !== Infinity && now >= releaseDue) {
+      releaseOverlay();
+      return false;
+    }
+    if ((video.paused || video.ended) && releaseTimer === null) scheduleRelease(video);
+    const staleAfter = delayMs + Math.max(1000, frameInterval * 3) + RETENTION_MARGIN_MS;
+    if (lastCaptureAt && now - lastCaptureAt > staleAfter) {
+      releaseOverlay();
+      return false;
+    }
+    return lastDrawnTime !== -Infinity;
   }
 
   function syncFullscreen() {
@@ -180,7 +268,7 @@
 
   function showBadge() {
     if (!badge) return;
-    badge.textContent = `Sonos: video −${(delayMs / 1000).toFixed(2)} s`;
+    badge.textContent = `Sonos Stream Fixed 1.6.0: video −${(delayMs / 1000).toFixed(2)} s`;
     badge.style.opacity = "1";
     clearTimeout(badgeTimer);
     badgeTimer = setTimeout(() => badge && (badge.style.opacity = "0"), 2000);
@@ -208,9 +296,23 @@
     const w = v.videoWidth;
     const h = v.videoHeight;
     if (!w || !h) return;
-    if (lastFrameTime) {
+    if (v.paused || v.ended) {
+      scheduleRelease(v);
+      return;
+    }
+    clearRelease();
+    overlayReleased = false;
+    lastCaptureAt = performance.now();
+    if (lastFrameTime !== null) {
       const d = showAt - lastFrameTime;
-      if (d > 4 && d < 200) frameInterval = frameInterval * 0.9 + d * 0.1;
+      if (d > 4 && d <= MAX_FRAME_INTERVAL_MS) {
+        frameIntervals.push(d);
+        if (frameIntervals.length > FRAME_INTERVAL_SAMPLES) frameIntervals.shift();
+        const sorted = [...frameIntervals].sort((a, b) => a - b);
+        // The lower median rejects a single VFR outlier; two consistent low-FPS
+        // samples replace the initial 30 fps estimate without a slow EWMA tail.
+        if (sorted.length > 1) frameInterval = sorted[Math.floor((sorted.length - 1) / 2)];
+      }
     }
     lastFrameTime = showAt;
     const oldestTime = showAt - delayMs - RETENTION_MARGIN_MS;
@@ -222,6 +324,7 @@
     const bytes = width * height * 4;
     if (bufferedBytes + pendingBytes + bytes > MEMORY_BUDGET_BYTES) return;
 
+    const epoch = captureEpoch;
     pendingCaptures++;
     pendingBytes += bytes;
     const opts = width === w && height === h ? {} : {
@@ -231,7 +334,7 @@
     };
     createImageBitmap(v, opts)
       .then((bmp) => {
-        if (gen !== generation || !enabled || showAt <= lastDrawnTime) {
+        if (epoch !== captureEpoch || gen !== generation || !enabled || overlayReleased || v.paused || v.ended || showAt <= lastDrawnTime) {
           bmp.close();
           return;
         }
@@ -263,9 +366,14 @@
   function render(now) {
     rafId = requestAnimationFrame(render);
     if (!video || !canvas) return;
+    const timestamp = now || performance.now();
     position();
+    overlayFresh(timestamp);
+    if (overlayReleased) return;
     // pick the latest frame whose delayed presentation time has arrived
-    const target = (now || performance.now()) - delayMs + frameInterval / 2;
+    // expectedDisplayTime is already a presentation timestamp. Adding half
+    // the source frame interval can display a 1 fps frame 500 ms early.
+    const target = timestamp - delayMs;
     let idx = -1;
     for (let i = 0; i < frames.length; i++) {
       if (frames[i].t <= target) idx = i;
@@ -286,23 +394,24 @@
     }
     if (canvas.style.visibility === "hidden") canvas.style.visibility = "visible";
     appliedDelay = delayMs;
+    drawDelay = Math.round(timestamp - t);
     lastDrawnTime = t;
     discardFrames(idx + 1);
   }
 
-  // ---------- sync with the Sonos Stream desktop app
+  // ---------- sync with the Sonos Stream Fixed 1.6.0 desktop app
   async function poll() {
     const ticket = ++sequence;
     const candidate = pickVideo();
     if (canvas?.isConnected === false) detach();
-    const drawn = canvas && video === candidate && appliedDelay === delayMs && lastDrawnTime !== -Infinity;
-    const mode = drawn ? "rendering" : video ? "buffering" : unsupported && !candidate ? "unsupported" : "idle";
+    const drawn = canvas && video === candidate && appliedDelay === delayMs && overlayFresh(performance.now());
+    const mode = drawn ? "rendering" : video ? (overlayReleased ? "idle" : "buffering") : unsupported && !candidate ? "unsupported" : "idle";
     pendingPoll = true;
     pollStarted = performance.now();
     let st;
     try {
       st = await chrome.runtime.sendMessage({type: "sonos-state", score, mode, appliedMs: drawn ? appliedDelay : 0,
-        size: drawn ? canvas.width + "x" + canvas.height : ""});
+        drawMs: drawn ? drawDelay : null, size: drawn ? canvas.width + "x" + canvas.height : ""});
     } catch {
       st = null;
     }

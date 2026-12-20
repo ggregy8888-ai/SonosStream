@@ -1,5 +1,5 @@
-// Polls the local Sonos Stream desktop app for video-delay state and latency settings.
-const PORTS = [8765, 8766, 8767, 8768];
+// Polls the local Sonos Stream Fixed 1.6.0 desktop app for video-delay state and latency settings.
+const PORTS = [8785, 8786, 8787, 8788];
 let goodPort = null;
 
 const tabs = new Map();
@@ -19,7 +19,7 @@ function expireFrames() {
 function chooseFrame(tabId, frameId, msg) {
   const frames = tabs.get(tabId) || new Map();
   if (msg) {
-    frames.set(frameId, {at: Date.now(), score: msg.score, appliedMs: msg.appliedMs, mode: msg.mode, size: msg.size});
+    frames.set(frameId, {at: Date.now(), score: msg.score, appliedMs: msg.appliedMs, drawMs: msg.drawMs, mode: msg.mode, size: msg.size});
     tabs.set(tabId, frames);
   }
   let winner;
@@ -45,7 +45,7 @@ async function readState() {
       });
       if (!r.ok) continue;
       const data = await r.json();
-      if (data && data.app === "SonosStream") {
+      if (data && data.app === "SonosStreamFixed160") {
         goodPort = port;
         return data;
       }
@@ -75,7 +75,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const current = chooseFrame(tabId);
       const changing = current?.mode === "rendering" && current.appliedMs !== state.video_delay_ms;
       sendResponse({...state, selected: !sender.tab || current?.id === frameId,
-        mode: changing ? "buffering" : current?.mode || "idle", size: current?.size || ""});
+        drawMs: current?.drawMs, mode: changing ? "buffering" : current?.mode || "idle", size: current?.size || ""});
     });
     return true;
   }

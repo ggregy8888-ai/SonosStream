@@ -4,13 +4,14 @@ $("version").textContent = "v" + chrome.runtime.getManifest().version;
 function render(state) {
   $("status").className = state ? "online" : "";
   $("status").textContent = !state ? "Disconnected" :
-    !state.version ? "Update desktop app to 1.5" : "Connected";
+    !state.version ? "Update desktop app to 1.6.0" : "Connected";
   $("room").textContent = state?.room || "—";
   $("format").textContent = state?.format?.toUpperCase() || "—";
 
   const enabled = state?.playing && state.video_delay_enabled && state.video_delay_ms > 0;
   const active = enabled && state.mode === "rendering";
   $("delay").textContent = active ? state.video_delay_ms + " ms" : "—";
+  $("draw").textContent = active && Number.isFinite(state.drawMs) ? state.drawMs + " ms" : "—";
   const modes = {
     rendering: state?.size ? "Active · " + state.size : "Active",
     buffering: "Buffering",
