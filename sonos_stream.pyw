@@ -1,5 +1,5 @@
 """
-Sonos Stream — streams Windows laptop audio to Sonos speakers over Wi-Fi.
+Sonos Stream Fixed 1.6.0 — streams Windows laptop audio to Sonos speakers over Wi-Fi.
 
 How it works:
   1. Captures audio from the chosen source (system loopback or microphone/input).
@@ -7,7 +7,7 @@ How it works:
   3. Encodes the stream as 16-bit WAV (default, lowest latency), 24-bit FLAC, or MP3 320 kbps.
   4. Serves the stream over the local network and instructs the Sonos speaker to play it.
 
-Launch: double-click the "Sonos Stream" Desktop shortcut (created by install.bat).
+Launch: double-click the "Sonos Stream Fixed 1.6.0" Desktop shortcut (created by install.bat).
 """
 
 import argparse
@@ -21,6 +21,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -31,10 +32,14 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 import stream_settings
+from level_meter import Meter
+from studio import DEFAULT, Tuning
+from stream_clock import ClockCorrection, bridge_gap
 from analog_presets import PRESET_CHOICES, PRESET_CONFIGS, AnalogPresetStreamProcessor
 from latency_calibration import LatencyCalibration, VIDEO_API_PORTS
 
-APP_NAME = "Sonos Stream"
+APP_NAME = "Sonos Stream Fixed 1.6.0"
+APP_VERSION = "1.6.0"
 SAMPLE_RATE = 44100
 CHANNELS = 2
 BLOCK_FRAMES = 1024            # ~21-23 ms per capture block
@@ -65,6 +70,20 @@ FORMATS = {
     },
 }
 DEFAULT_FORMAT = "wav"
+PURE = "pure"
+SOUND_CHOICES = [(PURE, "Pure Digital"), ("none", "Clean Protected")] + [
+    pair for pair in PRESET_CHOICES if pair[0] != "none"
+]
+
+
+def sound_description(preset, fmt):
+    if preset == PURE:
+        detail = {"flac": "24-bit, no added noise.", "wav": "16-bit PCM.",
+                  "mp3": "MP3 compression is still lossy."}
+        return "No effects or peak limiter. " + detail[fmt]
+    return PRESET_CONFIGS[preset].description
+
+
 API_PATH = "/api/state"
 CALIBRATE_PATH = "/api/calibrate"
 VIDEO_DELAY_MAX = 5.0          # seconds
@@ -74,16 +93,17 @@ AUTO_RESYNC_SILENCE_S = 1.5
 AUTO_RESYNC_COOLDOWN_S = 30.0
 AUTO_RESYNC_PERIOD_S = 1200.0  # 20 min — compensates crystal clock drift between PC and Sonos
 DRY_SILENCE_PEAK = 3e-4        # ~ -70 dBFS before adding vinyl crackle or tape hiss
+RESYNC_TIMEOUT_S = 3.0
+DSP_ERROR_LOG_INTERVAL_S = 5.0
 
-warnings.filterwarnings("ignore")   # soundcard occasionally warns about buffer discontinuities
-
-SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SonosStream")
+SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SonosStreamFixed160")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 LOG_FILE = os.path.join(SETTINGS_DIR, "stream_log.txt")
+LOG_MAX_LINES = 20000
 
 
 class StreamLog:
-    """Lightweight diagnostic log: lifecycle events plus a per-second stats line."""
+    """Diagnostic log with one backup, rotated only when a new session opens it."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -91,13 +111,20 @@ class StreamLog:
         self._t0 = time.monotonic()
         self._lines = 0
 
+    def _rotate_locked(self):
+        if self._f:
+            self._f.close()
+            self._f = None
+        if os.path.exists(LOG_FILE):
+            os.replace(LOG_FILE, LOG_FILE + ".prev")
+        self._f = open(LOG_FILE, "w", encoding="utf-8")
+        self._lines = 0
+
     def open(self):
         with self._lock:
             try:
                 os.makedirs(SETTINGS_DIR, exist_ok=True)
-                if self._f:
-                    self._f.close()
-                self._f = open(LOG_FILE, "w", encoding="utf-8")
+                self._rotate_locked()
             except Exception:
                 self._f = None
             self._t0 = time.monotonic()
@@ -107,18 +134,12 @@ class StreamLog:
         with self._lock:
             if not self._f:
                 return
-            if self._lines > 20000:
-                try:
-                    self._f.close()
-                    self._f = open(LOG_FILE, "w", encoding="utf-8")
-                except Exception:
-                    self._f = None
-                    return
-                self._lines = 0
             try:
                 self._f.write(f"{time.monotonic() - self._t0:8.2f}  {text}\n")
                 self._f.flush()
                 self._lines += 1
+                if self._lines > LOG_MAX_LINES:
+                    self._rotate_locked()
             except Exception:
                 pass
 
@@ -145,6 +166,26 @@ def save_settings(data):
     stream_settings.save(SETTINGS_FILE, data)
 
 
+APP_LOG = os.path.join(SETTINGS_DIR, "app.log")
+APP_LOG_MAX_BYTES = 512 * 1024
+
+
+def log_event(text):
+    """Timestamped lines in a persistent app log: startup, fatal crashes, Tk callback errors.
+
+    pythonw.exe swallows stderr, so without this file a startup crash leaves no trace.
+    """
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        if os.path.exists(APP_LOG) and os.path.getsize(APP_LOG) > APP_LOG_MAX_BYTES:
+            os.replace(APP_LOG, APP_LOG + ".prev")
+        with open(APP_LOG, "a", encoding="utf-8") as f:
+            for line in text.splitlines() or [""]:
+                f.write(f"{datetime.now().isoformat(timespec='seconds')}  {line}\n")
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------- stream broadcaster
 
 class Broadcaster:
@@ -162,6 +203,9 @@ class Broadcaster:
         self.dropped_since_sync_s = 0.0
         self.last_delivery = None
         self.source_changed = False
+        self.mp3_rate = None
+        self.reconnect_attempts = 0
+        self.transport_state = None
         self.gen = 0
         self._drop_lock = threading.Lock()
         self.stats = {}
@@ -176,6 +220,8 @@ class Broadcaster:
             "cap_frames": 0,
             "sil_blocks": 0,
             "drift_drops": 0,
+            "clock_frames": 0,
+            "overflows": 0,
         }
 
     def receiving(self):
@@ -206,10 +252,28 @@ class Broadcaster:
             if fmt is not None:
                 self.fmt = fmt
             self.preamble = b""
+            self.mp3_rate = None
             if need_preamble:
                 self.ready.clear()
             else:
                 self.ready.set()
+            clients = list(self._clients)
+        for q in clients:
+            self._drain_queue(q)
+        with self._drop_lock:
+            self.dropped_since_sync_s = 0.0
+
+    def commit_reset(self, *, fmt, preamble, ready, mp3_rate=None):
+        """Atomically publish a prepared encoder format, generation and header."""
+        with self._lock:
+            self.gen += 1
+            self.fmt = fmt
+            self.mp3_rate = mp3_rate
+            self.preamble = bytes(preamble)
+            if ready:
+                self.ready.set()
+            else:
+                self.ready.clear()
             clients = list(self._clients)
         for q in clients:
             self._drain_queue(q)
@@ -228,8 +292,9 @@ class Broadcaster:
             except queue.Empty:
                 break
 
-    def set_preamble(self, data):
+    def set_preamble(self, data, *, mp3_rate=None):
         with self._lock:
+            self.mp3_rate = mp3_rate
             self.preamble = bytes(data)
             self.ready.set()
 
@@ -260,7 +325,9 @@ class Broadcaster:
                 q.put_nowait(item)
             except queue.Full:
                 try:
-                    q.get_nowait()
+                    removed_at, _ = q.get_nowait()
+                    self.stats["overflows"] += 1
+                    self.note_dropped(item[0] - removed_at)
                     q.put_nowait(item)
                 except (queue.Empty, queue.Full):
                     pass
@@ -315,6 +382,7 @@ class StreamHandler(BaseHTTPRequestHandler):
         b.ready.wait(5)
         q, my_gen = b.add()
         try:
+            mp3_rate = b.mp3_rate
             gen, fmt, preamble, ready = b.stream_info()
             if path != fmt["path"]:
                 self.send_error(404)
@@ -322,6 +390,9 @@ class StreamHandler(BaseHTTPRequestHandler):
             if gen != my_gen or not ready or b.error or server.stopping.is_set():
                 self.send_error(503)
                 return
+            # Every listener starts with an empty bit reservoir. Its queue
+            # contains PCM, so trimming never splices LAME byte fragments.
+            mp3 = make_mp3_encoder(mp3_rate) if mp3_rate else None
             self._headers(fmt)
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -330,6 +401,8 @@ class StreamHandler(BaseHTTPRequestHandler):
                 pass
             if preamble:
                 self.wfile.write(preamble)
+            previous = None
+            trimmed = False
             while not server.stopping.is_set() and b.gen == my_gen:
                 try:
                     ts, data = q.get(timeout=0.25)
@@ -338,6 +411,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 if b.gen != my_gen or server.stopping.is_set():
                     break
                 if time.monotonic() - ts > MAX_BACKLOG_S:
+                    trimmed = True
                     ts_first = ts
                     while data is not None and time.monotonic() - ts > MAX_BACKLOG_S:
                         try:
@@ -350,6 +424,18 @@ class StreamHandler(BaseHTTPRequestHandler):
                     LOG.write(f"TRIM lag {cut:.2f} s (client {self.client_address[1]})")
                     if data is None:
                         continue
+                if mp3 is not None or fmt["mime"] == "audio/wav":
+                    if trimmed and previous is not None and not isinstance(data, PurePCM) and len(data) % 4 == 0:
+                        data = to_pcm16(bridge_gap(previous, to_float(data)))
+                    if len(data) >= 4:
+                        previous = to_float(data[-4:])[-1]
+                    trimmed = False
+                if mp3 is not None:
+                    data = mp3.encode(data)
+                    if not data:
+                        continue
+                if server.stopping.is_set() or b.gen != my_gen:
+                    break
                 self.wfile.write(data)
                 b.last_delivery = (my_gen, time.monotonic())
                 b.stats["sent_bytes"] += len(data)
@@ -491,6 +577,34 @@ def list_sources():
     return sources
 
 
+def select_source_index(sources, source_id=None, source_label=None):
+    """Prefer a validated stable ID; never guess between duplicate labels."""
+    if not sources:
+        return -1
+    if source_id:
+        matches = [i for i, (uid, _) in enumerate(sources) if uid == source_id]
+        if len(matches) == 1:
+            return matches[0]
+    if source_label:
+        matches = [i for i, (_, label) in enumerate(sources) if label == source_label]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            return -1
+    return 0 if not source_id and not source_label else -1
+
+
+def select_room_index(rooms, uid=None, name=None):
+    """A missing UID never authorizes switching to a different room."""
+    if uid:
+        matches = [i for i, room in enumerate(rooms) if room[2] == uid]
+    elif name:
+        matches = [i for i, room in enumerate(rooms) if room[0] == name]
+    else:
+        return 0 if len(rooms) == 1 else -1
+    return matches[0] if len(matches) == 1 else -1
+
+
 def device_rate(mic):
     """Native Windows device sample rate (usually 48000 or 44100)."""
     try:
@@ -513,27 +627,62 @@ def capture_soundcard(source_id, pcm_q, stop, fmt=None):
     """Push float32 blocks of shape (frames, 2) at the device's native sample rate."""
     import soundcard as sc
 
-    mic = sc.get_microphone(source_id, include_loopback=True)
-    rate = device_rate(mic) or SAMPLE_RATE
-    if fmt is not None:
-        fmt.update(rate=rate, loopback=mic.isloopback)
-    ch = 2 if mic.channels >= 2 else 1
-    with mic.recorder(samplerate=rate, channels=ch, blocksize=BLOCK_FRAMES) as rec:
-        while not stop.is_set():
-            data = rec.record(numframes=BLOCK_FRAMES)
-            if data.ndim == 1:
-                data = data[:, None]
-            if data.shape[1] == 1:
-                data = np.repeat(data, 2, axis=1)
-            elif data.shape[1] > 2:
-                data = data[:, :2]
-            block = np.ascontiguousarray(data, dtype=np.float32)
+    # SoundCard reports WASAPI gaps via warnings, including on pythonw
+    # where there is no stderr. Keep other warnings visible.
+    with warnings.catch_warnings():
+        original_warning = warnings.showwarning
+        owner = threading.get_ident()
+        gaps = 0
+        last_report = -float("inf")
+
+        def capture_warning(message, category, filename, lineno, file=None, line=None):
+            nonlocal gaps, last_report
+            if (threading.get_ident() == owner and issubclass(category, RuntimeWarning)
+                    and "data discontinuity in recording" in str(message).lower()):
+                gaps += 1
+                if fmt is not None:
+                    fmt["discontinuities"] = gaps
+                now = time.monotonic()
+                if now - last_report >= 5:
+                    LOG.write(f"CAPTURE discontinuities={gaps}")
+                    last_report = now
+                return
+            original_warning(message, category, filename, lineno, file=file, line=line)
+
+        warnings.filterwarnings("always", message="data discontinuity in recording",
+                                category=RuntimeWarning, module=r"soundcard(\.|$)")
+        warnings.showwarning = capture_warning
+        mic = sc.get_microphone(source_id, include_loopback=True)
+        rate = device_rate(mic) or SAMPLE_RATE
+        if fmt is not None:
+            fmt.update(rate=rate, loopback=mic.isloopback)
+        ch = 2 if mic.channels >= 2 else 1
+        with mic.recorder(samplerate=rate, channels=ch, blocksize=BLOCK_FRAMES) as rec:
             while not stop.is_set():
-                try:
-                    pcm_q.put(block, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
+                previous_gaps = gaps
+                data = rec.record(numframes=BLOCK_FRAMES)
+                if data.ndim == 1:
+                    data = data[:, None]
+                if data.shape[1] == 1:
+                    data = np.repeat(data, 2, axis=1)
+                elif data.shape[1] > 2:
+                    data = data[:, :2]
+                block = np.ascontiguousarray(data, dtype=np.float32)
+                if gaps != previous_gaps:
+                    block = CaptureGap(block)
+                while not stop.is_set():
+                    try:
+                        pcm_q.put(block, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+
+
+class CaptureGap:
+    """The driver signalled a discontinuity inside this capture block."""
+
+    def __init__(self, data):
+        self.data = data
 
 
 # ---------------------------------------------------------------- DSP & encoding
@@ -548,14 +697,14 @@ def to_float(block):
 SOFT_KNEE = 0.891   # -1 dBFS: signal below this threshold passes untouched
 
 
-def soft_clip(x):
+def soft_clip(x, ceiling=1.0):
     """Softly round peaks above -1 dBFS instead of hard digital clipping."""
     a = np.abs(x)
     over = a > SOFT_KNEE
     if not over.any():
         return x
     y = x.copy()
-    k = 1.0 - SOFT_KNEE
+    k = ceiling - SOFT_KNEE
     y[over] = np.sign(x[over]) * (SOFT_KNEE + k * np.tanh((a[over] - SOFT_KNEE) / k))
     return y
 
@@ -569,15 +718,40 @@ def to_int24(x):
     return np.rint(np.clip(x, -1.0, 1.0 - 1.0 / 8388608) * 8388608).astype(np.int32) << 8
 
 
+_DSP_LOG_LOCK = threading.Lock()
+_DSP_LAST_LOG = {}
+
+
+def _log_dsp_error(preset, exc):
+    key = (str(preset), type(exc).__name__, str(exc))
+    now = time.monotonic()
+    with _DSP_LOG_LOCK:
+        if now - _DSP_LAST_LOG.get(key, -float("inf")) < DSP_ERROR_LOG_INTERVAL_S:
+            return
+        _DSP_LAST_LOG[key] = now
+        LOG.write(f"DSP ERROR preset={preset} error={type(exc).__name__}: {exc}; using clean audio")
+
+
 def process_float(block, analog_proc=None, preset_state=None):
     """Process a block in float32: analog preset (if enabled) -> soft-knee peak limiter."""
-    x = to_float(block)
+    if (preset_state or {}).get("preset") == PURE:
+        return to_float(block)
+    clean = to_float(block).copy()
+    x = clean.copy()
+    tuning = (preset_state or {}).get("tuning", DEFAULT)
     if analog_proc is not None:
         preset = (preset_state or {}).get("preset", "none")
         try:
+            if isinstance(analog_proc, AnalogPresetStreamProcessor):
+                analog_proc.tuning = tuning
             x = analog_proc.process(x, preset=preset)
-        except Exception:
-            pass
+            if preset != "none":
+                # Leave space for rounding, even on high-drive profiles with
+                # positive trim. This is sample protection, not a dBTP guarantee.
+                return soft_clip(x, ceiling=10 ** (-0.3/20)) if tuning.protect else x
+        except Exception as exc:
+            x = clean.copy()
+            _log_dsp_error(preset, exc)
     return soft_clip(x)
 
 
@@ -637,21 +811,32 @@ class FlacSink:
         return b""
 
 
+class PurePCM(bytes):
+    """Mark blocks that must also bypass the HTTP gap smoother."""
+
+
+def make_mp3_encoder(rate):
+    import lameenc
+    encoder = lameenc.Encoder()
+    encoder.set_bit_rate(BITRATE_KBPS)
+    encoder.set_in_sample_rate(rate)
+    encoder.set_channels(CHANNELS)
+    encoder.set_quality(2)
+    return encoder
+
+
 class Mp3Out:
+    """Fan out whole PCM blocks. Only the HTTP writer owns a live LAME stream."""
+
     def __init__(self, broadcaster, rate):
-        import lameenc
+        make_mp3_encoder(rate)  # fail at startup if the encoder is unavailable
         self.b = broadcaster
-        self.enc = lameenc.Encoder()
-        self.enc.set_bit_rate(BITRATE_KBPS)
-        self.enc.set_in_sample_rate(rate)
-        self.enc.set_channels(CHANNELS)
-        self.enc.set_quality(2)
-        broadcaster.set_preamble(b"")
+        self.pure = False
+        broadcaster.set_preamble(b"", mp3_rate=rate)
 
     def write(self, x):
-        mp3 = self.enc.encode(to_pcm16(x))
-        if mp3:
-            self.b.push(bytes(mp3))
+        pcm = to_pcm16(x)
+        self.b.push(PurePCM(pcm) if self.pure else pcm)
 
     def close(self):
         pass
@@ -660,10 +845,12 @@ class Mp3Out:
 class WavOut:
     def __init__(self, broadcaster, rate):
         self.b = broadcaster
+        self.pure = False
         broadcaster.set_preamble(wav_header(rate))
 
     def write(self, x):
-        self.b.push(to_pcm16(x))
+        pcm = to_pcm16(x)
+        self.b.push(PurePCM(pcm) if self.pure else pcm)
 
     def close(self):
         pass
@@ -682,8 +869,12 @@ class FlacOut:
             self.sink, "w", samplerate=rate, channels=CHANNELS, format="FLAC", subtype="PCM_24"
         )
         self.rng = np.random.default_rng()
+        self.dither = True
 
     def write(self, x):
+        if not self.dither:
+            self.f.write(to_int24(x))
+            return
         n = x.shape[0]
         tpdf = (self.rng.random((n, CHANNELS)) - self.rng.random((n, CHANNELS))) * (FLAC_DITHER_LSB / 8388608)
         self.f.write(to_int24(x + tpdf.astype(np.float32)))
@@ -706,15 +897,28 @@ def _drain_queue(q):
             break
 
 
-def _crossfade_tail(prev_tail, nxt_block, xfade_frames=64):
-    """Smoothly crossfade the previous block's tail into the next block after a drift-drop."""
-    if prev_tail is None or len(prev_tail) == 0 or len(nxt_block) == 0:
-        return nxt_block
-    k = min(xfade_frames, len(prev_tail), len(nxt_block))
-    w = np.linspace(0.0, 1.0, k, endpoint=False, dtype=np.float32)[:, None]
-    out = nxt_block.copy()
-    out[:k] = (1.0 - w) * prev_tail[-k:] + w * nxt_block[:k]
-    return out
+def _reinit_cancelled(req):
+    with req["lock"]:
+        return bool(req.get("cancelled"))
+
+
+def _cancel_reinit(req):
+    with req["lock"]:
+        req["cancelled"] = True
+    req["decision"].set()
+
+
+def _ack_reinit(ctrl, req):
+    req["ack"].set()
+    if ctrl is not None and ctrl.get("reinit_req") is req:
+        ctrl["reinit_req"] = None
+
+
+def _rebind_output(out, broadcaster):
+    if hasattr(out, "b"):
+        out.b = broadcaster
+    if hasattr(out, "sink"):
+        out.sink.b = broadcaster
 
 
 def encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=DEFAULT_FORMAT, ctrl=None):
@@ -727,7 +931,11 @@ def encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=D
         broadcaster.ready.set()
         req = ctrl and ctrl.get("reinit_req")
         if req is not None:
+            with req["lock"]:
+                req["cancelled"] = True
             req["done"].set()
+            req["decision"].set()
+            _ack_reinit(ctrl, req)
 
 
 def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=DEFAULT_FORMAT, ctrl=None):
@@ -743,6 +951,7 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
     rate = (fmt or {}).get("rate") or SAMPLE_RATE
     if ctrl is not None:
         ctrl["encode_rate"] = rate
+        ctrl["meter"] = Meter(rate)
 
     active_fmt = out_fmt if out_fmt in OUTPUTS else DEFAULT_FORMAT
     out = OUTPUTS[active_fmt](broadcaster, rate)
@@ -751,12 +960,14 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
 
         initial_preset = (preset_state or {}).get("preset", "none")
         seed = int((preset_state or {}).get("seed", 42))
-        analog_proc = AnalogPresetStreamProcessor(rate, preset=initial_preset, seed=seed)
+        analog_proc = (None if initial_preset == PURE else
+                       AnalogPresetStreamProcessor(rate, preset=initial_preset, seed=seed))
 
         clock_t0 = time.monotonic()
         emitted_frames = 0
-        prev_tail = None
-        skip_xfade_next = False
+        clock = ClockCorrection()
+        previous = continuation = None
+        was_gap = False
         dry_silence_s = 0.0
 
         while not stop.is_set():
@@ -767,22 +978,63 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                     new_fmt = req.get("fmt") or active_fmt
                     if new_fmt not in OUTPUTS:
                         new_fmt = active_fmt
+                    if _reinit_cancelled(req) or stop.is_set():
+                        _ack_reinit(ctrl, req)
+                        return
                     try:
                         out.close()
                     except Exception:
                         pass
+                    if _reinit_cancelled(req) or stop.is_set():
+                        _ack_reinit(ctrl, req)
+                        return
+
+                    # Construct against an isolated broadcaster. No current-session
+                    # format, generation, preamble or client queue changes during prepare.
                     _drain_queue(pcm_q)
+                    staged = Broadcaster()
+                    staged.reset(need_preamble=True, fmt=new_fmt)
+                    staged_out = OUTPUTS[new_fmt](staged, rate)
+                    with req["lock"]:
+                        prepared = not req.get("cancelled") and not stop.is_set()
+                        if prepared:
+                            req["out"] = staged_out
+                            req["staged"] = staged
+                            req["prepared"] = True
+                            req["done"].set()
+                    if not prepared:
+                        try:
+                            staged_out.close()
+                        finally:
+                            _ack_reinit(ctrl, req)
+                        return
+
+                    while not req["decision"].wait(0.1):
+                        if stop.is_set():
+                            _cancel_reinit(req)
+                    with req["lock"]:
+                        committed = bool(req.get("committed") and not req.get("cancelled"))
+                    if not committed:
+                        try:
+                            staged_out.close()
+                        finally:
+                            _ack_reinit(ctrl, req)
+                        return
+
+                    out = staged_out
                     active_fmt = new_fmt
-                    broadcaster.flush_and_bump_gen(need_preamble=True, fmt=active_fmt)
-                    out = OUTPUTS[active_fmt](broadcaster, rate)
+                    # Network ownership checks can be slow. Discard samples
+                    # captured while the previous connection was being retired.
+                    _drain_queue(pcm_q)
                     clock_t0 = time.monotonic()
+                    ctrl["meter"] = Meter(rate)
                     emitted_frames = 0
-                    prev_tail = None
-                    skip_xfade_next = False
+                    clock = ClockCorrection()
+                    previous = continuation = None
+                    was_gap = False
                     dry_silence_s = 0.0
                     first = None
-                    ctrl["reinit_req"] = None
-                    req["done"].set()
+                    _ack_reinit(ctrl, req)
                     continue
 
             if first is not None:
@@ -809,10 +1061,18 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                     n_sil = min(BLOCK_FRAMES, deficit)
                     block = silence_chunk[:n_sil]
 
+            # Snapshot all mode flags once per block, including the FLAC choice.
+            mode = (preset_state or {}).copy()
+            pure = mode.get("preset") == PURE
+            calibration = ctrl.get("calibration") if ctrl is not None else None
+            measuring = calibration is not None and calibration.busy
+            discontinuity = isinstance(block, CaptureGap)
+            if discontinuity:
+                block = block.data
+            dry = to_float(block)
             if from_capture:
                 broadcaster.stats["cap_blocks"] += 1
                 broadcaster.stats["cap_frames"] += len(block)
-                dry = to_float(block)
                 in_peak = float(np.max(np.abs(dry))) if dry.size else 0.0
                 if in_peak < DRY_SILENCE_PEAK:
                     dry_silence_s += len(dry) / float(rate)
@@ -824,33 +1084,90 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                 # Clock-lead limiter: prevent capture bursts from racing ahead and inflating Sonos's buffer
                 now = time.monotonic()
                 lead_s = (emitted_frames / float(rate)) - (now - clock_t0)
-                if lead_s > 0.065 and in_peak < 5e-4:
+                if lead_s > 0.120 or (lead_s > 0.065 and in_peak < 5e-4):
                     broadcaster.stats["drift_drops"] += 1
-                    skip_xfade_next = True
+                    if continuation is None:
+                        # The start of the FIRST skipped block has never been sent.
+                        continuation = dry[:128].copy()
                     continue
-                if lead_s > 0.120:
-                    broadcaster.stats["drift_drops"] += 1
-                    skip_xfade_next = True
-                    continue
+                if not pure and not measuring:
+                    dry = clock.adjust(dry, lead_s)
+                    broadcaster.stats["clock_frames"] += len(dry) - len(block)
+                else:
+                    clock.lead = 0.0
             else:
                 broadcaster.stats["sil_blocks"] += 1
                 dry_silence_s += len(block) / float(rate)
                 if ctrl is not None:
                     ctrl["dry_silence_s"] = dry_silence_s
 
-            x = process_float(block, analog_proc, preset_state)
-            if skip_xfade_next:
-                x = _crossfade_tail(prev_tail, x)
-                skip_xfade_next = False
-            if len(x) >= 64:
-                prev_tail = x[-64:].copy()
-            calibration = ctrl.get("calibration") if ctrl is not None else None
-            if calibration is not None and calibration.busy:
-                x = calibration.mix(x)
+            gap = not from_capture
+            if not pure and (discontinuity or continuation is not None or was_gap != gap):
+                dry = bridge_gap(previous, dry, continuation)
+            continuation = None
+            was_gap = gap
+            previous = dry[-1].copy()
+            # Probes traverse the same filters and variable delay as music.
+            if measuring:
+                dry = calibration.mix(dry)
+            if pure:
+                x = dry
+                if analog_proc is not None and analog_proc.preset != "none":
+                    # Wind down the delayed analog path before the exact bypass.
+                    n = min(len(dry), round(0.010 * rate))
+                    old = process_float(dry[:n], analog_proc, {"preset": analog_proc.preset,
+                                                               "tuning": analog_proc.tuning})
+                    x = bridge_gap(old[0], dry, old, frames=n)
+                analog_proc = None
+            else:
+                if analog_proc is None:
+                    analog_proc = AnalogPresetStreamProcessor(rate, preset="none", seed=seed)
+                x = process_float(dry, analog_proc, mode)
+            if isinstance(out, FlacOut):
+                out.dither = not pure and mode.get("flac_dither", True)
+            if isinstance(out, (WavOut, Mp3Out)):
+                out.pure = pure
+            if ctrl is not None and ctrl.get("meter") is not None:
+                try:
+                    ctrl["meter"].feed(x)
+                except Exception as exc:
+                    ctrl["meter"] = None
+                    LOG.write(f"Level meter disabled: {exc}")
             out.write(x)
             emitted_frames += len(x)
     finally:
         out.close()
+
+
+class ReconnectPolicy:
+    """Bound retries for one outage, even with repeated short-lived clients."""
+
+    delays = (6, 12, 24)
+
+    def __init__(self):
+        self.started = None
+        self.healthy = None
+        self.attempts = 0
+
+    def due(self, now, receiving, eligible):
+        if receiving:
+            self.started = None
+            if self.healthy is None:
+                self.healthy = now
+            if now - self.healthy >= 5:
+                self.attempts = 0
+            return False
+        self.healthy = None
+        if not eligible:
+            self.started = None
+            return False
+        if self.started is None:
+            self.started = now
+        if self.attempts == len(self.delays) or now - self.started < self.delays[self.attempts]:
+            return False
+        self.attempts += 1
+        self.started = now
+        return True
 
 
 class AudioStreamer:
@@ -864,6 +1181,7 @@ class AudioStreamer:
         self.video_server = None
         self.error = None
         self.speaker_ip = None
+        self.speaker_uid = None
         self.out_fmt = DEFAULT_FORMAT
         self.fmt = {}
         self._ctrl = {"reinit_req": None, "dry_silence_s": 0.0}
@@ -934,6 +1252,7 @@ class AudioStreamer:
         on_resync=None,
         *,
         speaker_ip=None,
+        speaker_uid=None,
     ):
         with self._operation_lock:
             if self.server is not None:
@@ -942,6 +1261,7 @@ class AudioStreamer:
             broadcaster = self.broadcaster = Broadcaster()
             self.error = None
             self.speaker_ip = speaker_ip
+            self.speaker_uid = speaker_uid
             self.out_fmt = out_fmt if out_fmt in FORMATS else DEFAULT_FORMAT
             self.auto_resync = bool(auto_resync)
             self.on_resync_cb = on_resync
@@ -951,8 +1271,9 @@ class AudioStreamer:
             self._last_sync_at = time.monotonic()
             self._needs_resync = False
             self._stream_uris = set()
+            self._release_only = False
 
-            coordinator = sonos_coordinator(speaker_ip) if speaker_ip else None
+            coordinator = self._current_coordinator()
             host = local_ip_towards(coordinator.ip_address) if coordinator else "127.0.0.1"
             allowed_clients = (speaker_ip, coordinator.ip_address) if coordinator else ("127.0.0.1",)
             broadcaster.reset(need_preamble=True, fmt=self.out_fmt)
@@ -1002,6 +1323,26 @@ class AudioStreamer:
                 self._play_on_sonos(coordinator)
             threading.Thread(target=self._stats_loop, args=(stop, pcm_q, broadcaster), daemon=True).start()
 
+    def _current_coordinator(self):
+        if not self.speaker_ip:
+            return None
+        if self.speaker_uid:
+            import soco
+            if soco.SoCo(self.speaker_ip).uid != self.speaker_uid:
+                raise RuntimeError("The speaker address changed. Refresh and select the room again.")
+        return sonos_coordinator(self.speaker_ip)
+
+    def _can_restart(self, coordinator, reason):
+        if not owns_sonos_stream(coordinator, self._stream_uris):
+            return False
+        if reason in ("reconnect", "auto-pause"):
+            try:
+                state = coordinator.get_current_transport_info()["current_transport_state"]
+                return state == "PLAYING"
+            except Exception:
+                return False
+        return True
+
     def _play_on_sonos(self, coordinator, *, refresh=False):
         self.server.allowed_clients = frozenset((self.speaker_ip, coordinator.ip_address))
         self._coordinator = coordinator
@@ -1010,47 +1351,127 @@ class AudioStreamer:
         if refresh:
             url += f"?r={int(time.monotonic() * 1000)}"
         self.broadcaster.source_changed = False
-        self._stream_uris.add(url)
+        self._stream_uris = {url}
         LOG.write(f"Sonos play_uri {url}")
         sonos_play(self.speaker_ip, url, self.out_fmt, coordinator=coordinator)
 
     def resync(self, new_fmt=None, reason="manual", *, session=None):
-        """Reopen the stream and restart Sonos playback within the current session."""
+        """Prepare an encoder off to the side, then atomically commit the current session."""
         session = self.stop_event if session is None else session
         with self._operation_lock:
             if session is not self.stop_event or session.is_set() or self.server is None:
                 return False
             if self.calibration is not None and self.calibration.busy:
-                if reason == "auto-pause":
+                if reason in ("auto-pause", "reconnect"):
                     return False
                 self.calibration.cancel("Calibration interrupted by a playback reset. Try again.")
             target_fmt = new_fmt if new_fmt in FORMATS else self.out_fmt
             if self.broadcaster.error:
                 raise RuntimeError(self.broadcaster.error)
-            coordinator = sonos_coordinator(self.speaker_ip) if self.speaker_ip else None
-            if reason == "auto-pause" and coordinator is not None:
-                if not owns_sonos_stream(coordinator, self._stream_uris):
-                    return False
-            done = threading.Event()
-            self._ctrl["reinit_req"] = {"fmt": target_fmt, "done": done}
-            if session.is_set():
-                return False
-            ready = done.wait(3.0) and self.broadcaster.ready.wait(3.0)
-            if session.is_set():
-                return False
-            if not ready:
-                self.broadcaster.error = "Timed out resetting the audio encoder"
-            if self.broadcaster.error:
-                raise RuntimeError(self.broadcaster.error)
-            self.out_fmt = target_fmt
+            pending = self._ctrl.get("reinit_req")
+            if pending is not None:
+                if not pending["ack"].is_set():
+                    raise RuntimeError("The previous encoder reset is still closing. Try again shortly.")
+                if self._ctrl.get("reinit_req") is pending:
+                    self._ctrl["reinit_req"] = None
+            coordinator = self._current_coordinator()
             if coordinator is not None:
-                if reason == "auto-pause" and not owns_sonos_stream(coordinator, self._stream_uris):
+                if reason == "reconnect" and self.broadcaster.receiving():
                     return False
+                if not self._can_restart(coordinator, reason):
+                    if reason in ("auto-pause", "reconnect"):
+                        return False
+                    raise RuntimeError("Could not confirm the current Sonos source. Stop and press Play to take over.")
+            if session.is_set():
+                return False
+
+            req = {
+                "fmt": target_fmt,
+                "done": threading.Event(),
+                "decision": threading.Event(),
+                "ack": threading.Event(),
+                "lock": threading.Lock(),
+                "cancelled": False,
+                "committed": False,
+                "prepared": False,
+                "out": None,
+                "staged": None,
+            }
+            self._ctrl["reinit_req"] = req
+            deadline = time.monotonic() + RESYNC_TIMEOUT_S
+            while not req["done"].wait(0.05):
+                if session is not self.stop_event or session.is_set():
+                    _cancel_reinit(req)
+                    return False
+                if time.monotonic() >= deadline:
+                    _cancel_reinit(req)
+                    self.broadcaster.error = "Timed out resetting the audio encoder"
+                    raise RuntimeError(self.broadcaster.error)
+            if session is not self.stop_event or session.is_set():
+                _cancel_reinit(req)
+                return False
+            if self.broadcaster.error:
+                _cancel_reinit(req)
+                raise RuntimeError(self.broadcaster.error)
+
+            with req["lock"]:
+                prepared = bool(req.get("prepared") and not req.get("cancelled"))
+                staged = req.get("staged")
+                staged_out = req.get("out")
+            if not prepared or staged is None or staged_out is None:
+                _cancel_reinit(req)
+                raise RuntimeError(self.broadcaster.error or "Audio encoder reset was cancelled")
+            if coordinator is not None:
+                if not self._can_restart(coordinator, reason):
+                    _cancel_reinit(req)
+                    self._release_only = True
+                    self.broadcaster.error = "Reset cancelled. Could not confirm the Sonos source or playback state."
+                    return False
+
+            try:
+                with req["lock"]:
+                    if req.get("cancelled") or session is not self.stop_event or session.is_set():
+                        req["cancelled"] = True
+                    else:
+                        _, _, preamble, ready = staged.stream_info()
+                        self.broadcaster.commit_reset(fmt=target_fmt, preamble=preamble, ready=ready,
+                                                      mp3_rate=staged.mp3_rate)
+                        _rebind_output(staged_out, self.broadcaster)
+                        self.out_fmt = target_fmt
+                        req["committed"] = True
+                        req["decision"].set()
+                if not req.get("committed"):
+                    req["decision"].set()
+                    if session is not self.stop_event or session.is_set():
+                        return False
+                    raise RuntimeError("Audio encoder reset was cancelled")
+            except Exception:
+                _cancel_reinit(req)
+                raise
+
+            # Only the resync thread publishes fmt/gen. An acknowledgement timeout
+            # therefore cannot leave a late request able to mutate this session.
+            if not req["ack"].wait(RESYNC_TIMEOUT_S):
+                self.broadcaster.error = "Timed out waiting for the new audio encoder"
+                raise RuntimeError(self.broadcaster.error)
+            if session.is_set():
+                return False
+            if coordinator is not None:
                 try:
+                    # The group or source may have changed during encoder preparation.
+                    coordinator = self._current_coordinator()
+                    if not self._can_restart(coordinator, reason) or session.is_set():
+                        self._release_only = True
+                        self.broadcaster.error = "Playback changed during reset. Select Play to start again."
+                        return False
                     self._play_on_sonos(coordinator, refresh=True)
                 except Exception as e:
                     self.error = f"Could not restart Sonos playback: {e}"
+                    if session is not self.stop_event or session.is_set():
+                        return False
                     raise RuntimeError(self.error) from e
+            if session is not self.stop_event or session.is_set():
+                return False
             self._last_sync_at = time.monotonic()
             self._needs_resync = False
             LOG.write(f"RESYNC ({reason}) format={target_fmt}")
@@ -1067,6 +1488,7 @@ class AudioStreamer:
         coord = None
         last_sonos_state = None
         check_uri_at = 0.0
+        retries = ReconnectPolicy()
         while not stop.wait(1.0):
             st = dict(broadcaster.stats)
             d = {k: st[k] - prev.get(k, 0) for k in st}
@@ -1075,9 +1497,8 @@ class AudioStreamer:
             sonos = ""
             if self.speaker_ip:
                 try:
-                    if coord is None:
-                        coord = sonos_coordinator(self.speaker_ip)
-                    if time.monotonic() >= check_uri_at:
+                    if coord is None or time.monotonic() >= check_uri_at:
+                        coord = self._current_coordinator()
                         check_uri_at = time.monotonic() + 3
                         generation = broadcaster.gen
                         uri = coord.get_current_media_info().get("uri", "")
@@ -1094,6 +1515,19 @@ class AudioStreamer:
                 return
             now = time.monotonic()
             since_sync = now - self._last_sync_at
+            broadcaster.transport_state = sonos_state
+            eligible = (self.auto_resync and self.speaker_ip and sonos_state == "PLAYING"
+                        and not broadcaster.source_changed and not broadcaster.error
+                        and not self.error and (not self.calibration or not self.calibration.busy))
+            retry = retries.due(now, broadcaster.receiving(), eligible and since_sync >= 2)
+            broadcaster.reconnect_attempts = retries.attempts
+            if retry:
+                LOG.write(f"RECONNECT attempt {retries.attempts}")
+                try:
+                    self.resync(reason="reconnect", session=stop)
+                except Exception as exc:
+                    LOG.write(f"RECONNECT failed: {exc}")
+                continue
             if since_sync > 8.0:
                 if broadcaster.dropped_since_sync_s >= 0.15:
                     self._needs_resync = True
@@ -1109,11 +1543,11 @@ class AudioStreamer:
                 f"cap {d['cap_frames'] / rate:4.2f}s ({d['cap_blocks']} blk) sil {d['sil_blocks']} blk | "
                 f"pushed {d['pushed_bytes'] / 1024:6.1f} KB, sent {d['sent_bytes'] / 1024:6.1f} KB | "
                 f"queue {broadcaster.queued()} chunks, pcm_q {pcm_q.qsize()} | "
-                f"trims {d['dropped_items']} drift {d['drift_drops']} | clients {broadcaster.count()}{sonos}"
+                f"trims {d['dropped_items']} overflows {d['overflows']} clock {d['clock_frames']:+d} drift {d['drift_drops']} | clients {broadcaster.count()}{sonos}"
             )
 
             if (
-                self.auto_resync
+                self.auto_resync and broadcaster.receiving() and sonos_state == "PLAYING"
                 and (self.calibration is None or not self.calibration.busy)
                 and self._needs_resync
                 and since_sync >= AUTO_RESYNC_COOLDOWN_S
@@ -1137,6 +1571,9 @@ class AudioStreamer:
             LOG.write("STOP")
             if self.calibration is not None:
                 self.calibration.cancel("Playback stopped during calibration.")
+            req = self._ctrl.get("reinit_req")
+            if req is not None:
+                _cancel_reinit(req)
             self.broadcaster.ready.set()
             for srv in (self.server, self.video_server):
                 if srv is not None:
@@ -1150,7 +1587,8 @@ class AudioStreamer:
                     LOG.write(f"Worker did not stop in time: {worker.name}")
             self._workers.clear()
             if self._coordinator is not None:
-                sonos_stop(self._coordinator, self._stream_uris)
+                if not self._release_only:
+                    sonos_stop(self._coordinator, self._stream_uris)
                 self._coordinator = None
             LOG.close()
 
@@ -1246,9 +1684,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument(
         "--preset",
-        choices=list(PRESET_CONFIGS.keys()),
+        choices=[key for key, _ in SOUND_CHOICES],
         default=None,
-        help="Initial analog emulation preset (vinyl / cassette)",
+        help="Start with pure (Pure Digital), none (Clean Protected), vinyl or cassette",
     )
     parser.add_argument(
         "--format",
@@ -1270,6 +1708,7 @@ def parse_args(argv=None):
 def main(argv=None):
     import tkinter as tk
     from tkinter import ttk, messagebox
+    import studio_ui as ui
 
     cli_args = parse_args(argv)
     settings = load_settings()
@@ -1289,10 +1728,15 @@ def main(argv=None):
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
-    root.title(f"{APP_NAME}  1.5")
+    root.title(APP_NAME)
     root.resizable(False, False)
+
+    def _log_callback_exception(exc, val, tb):
+        log_event("CALLBACK ERROR\n" + "".join(traceback.format_exception(exc, val, tb)))
+
+    root.report_callback_exception = _log_callback_exception
     scale = root.winfo_fpixels("1i") / 96
-    accent = "#10675F"
+    accent = ui.MINT
     state.update(room_id="", undo=None, save_job=None, volume_seq=0, switch=False)
     save_error = tk.StringVar()
     def flush_settings():
@@ -1310,25 +1754,94 @@ def main(argv=None):
             root.after_cancel(state["save_job"])
         state["save_job"] = root.after(350, flush_settings)
 
-    style = ttk.Style(root)
-    style.configure("Accent.TLabel", foreground=accent, font=("Segoe UI", 10, "bold"))
-    style.configure("Field.TLabel", font=("Segoe UI", 10, "bold"))
-    style.configure("Status.TLabel", foreground=accent, font=("Segoe UI", 10, "bold"))
-    style.configure("Hint.TLabel", foreground="#536170")
-    style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 4))
-    style.configure("Nudge.TButton", padding=(4, 2))
+    style = ui.theme(root)
+    UI_COLORS = {
+        "accent_hover": "#95efd5", "stop": "#b83739", "stop_hover": "#d74948",
+        "disabled_bg": "#2b373c", "disabled_fg": ui.OFF, "ok": ui.MINT,
+        "warn": ui.AMBER, "error": ui.RED, "idle": ui.SUB,
+        "pin_off_bg": ui.BUTTON, "pin_off_hover": "#385158", "pin_off_fg": ui.TEXT,
+    }
+
+    BUTTON_FONT = ("Segoe UI", 10, "bold")
+    # mode -> (text or None to keep the label, bg, hover bg, fg)
+    BUTTON_MODES = {
+        "play": ("▶ Play", accent, UI_COLORS["accent_hover"], ui.BASE),
+        "stop": ("■ Stop", UI_COLORS["stop"], UI_COLORS["stop_hover"], "#FFFFFF"),
+        "neutral": (None, UI_COLORS["pin_off_bg"], UI_COLORS["pin_off_hover"], UI_COLORS["pin_off_fg"]),
+        "active": (None, accent, UI_COLORS["accent_hover"], ui.BASE),
+    }
+
+    class FlatButton(tk.Button):
+        """Footer button: shared geometry for all footer buttons, ttk-like .state(), color modes."""
+
+        def __init__(self, master, mode="neutral", text="", **kw):
+            self._mode = mode
+            self._label = text
+            self._enabled = True
+            super().__init__(
+                master, font=BUTTON_FONT, relief="flat", borderwidth=0,
+                highlightthickness=1, highlightbackground=ui.PANEL, cursor="hand2",
+                padx=12, pady=5, text=text, **kw,
+            )
+            self._apply()
+
+        def set_mode(self, mode, text=None):
+            self._mode = mode
+            if text is not None:
+                self._label = text
+            self._apply()
+
+        def state(self, spec):
+            if "disabled" in spec:
+                self._enabled = False
+                self.config(state="disabled")
+            if "!disabled" in spec:
+                self._enabled = True
+                self.config(state="normal")
+            self._apply()
+
+        def _apply(self):
+            text, bg, hover, fg = BUTTON_MODES[self._mode]
+            if text is None:
+                text = self._label
+            if not self._enabled:
+                bg = hover = UI_COLORS["disabled_bg"]
+                fg = UI_COLORS["disabled_fg"]
+                cursor = "arrow"
+            else:
+                cursor = "hand2"
+            self.config(
+                text=text, background=bg, foreground=fg,
+                activebackground=hover, activeforeground=fg,
+                disabledforeground=UI_COLORS["disabled_fg"], cursor=cursor,
+            )
 
     canvas = tk.Canvas(
-        root, background=style.lookup("TFrame", "background"), highlightthickness=0, borderwidth=0
+        root, background=ui.BASE, highlightthickness=0, borderwidth=0
     )
     vbar = ttk.Scrollbar(root, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=vbar.set)
     canvas.grid(row=0, column=0, sticky="nsew")
     root.rowconfigure(0, weight=1)
     root.columnconfigure(0, weight=1)
-    frm = ttk.Frame(canvas, padding=tuple(round(n * scale) for n in (16, 12, 16, 6)))
+    compact = root.winfo_screenwidth() / scale < 985
+    margin = round(16 * scale)
+    desk = ttk.Frame(canvas, style="Base.TFrame", padding=(margin, margin, margin, 0))
+    desk.columnconfigure(0, weight=1)
+    if not compact:
+        desk.columnconfigure(1, weight=1, minsize=round(395*scale))
+    header = ui.DeviceHeader(desk, compact)
+    header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+    meters = ui.MeterPanel(desk, lambda: streamer._ctrl.get("meter") if state["playing"] else None, scale)
+    meters.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+    left = ttk.Frame(desk, padding=margin)
+    left.grid(row=2, column=0, sticky="nsew", padx=(0, 0 if compact else 6))
+    left.columnconfigure(0, weight=1)
+    ttk.Label(left, text="PLAYBACK", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 10))
+    frm = ttk.Frame(left)
+    frm.grid(row=1, column=0, sticky="ew")
     frm.columnconfigure(1, weight=1)
-    content_window = canvas.create_window((0, 0), window=frm, anchor="nw")
+    content_window = canvas.create_window((0, 0), window=desk, anchor="nw")
 
     # Keep playback controls accessible when the settings need to scroll.
     footer = ttk.Frame(root, padding=(18, 10, 18, 14))
@@ -1337,30 +1850,33 @@ def main(argv=None):
 
     def fit_window():
         root.update_idletasks()
-        w = max(round(430 * scale), frm.winfo_reqwidth(), footer.winfo_reqwidth())
-        h = frm.winfo_reqheight()
+        w = max(round((465 if compact else 915) * scale), desk.winfo_reqwidth(), footer.winfo_reqwidth())
+        h = desk.winfo_reqheight()
         max_h = max(180, root.winfo_screenheight() - footer.winfo_reqheight() - 120)
         canvas.configure(width=w, height=min(h, max_h), scrollregion=(0, 0, w, h))
         canvas.itemconfigure(content_window, width=w)
         if h > max_h:
             vbar.grid(row=0, column=1, sticky="ns")
-            root.resizable(False, True)
         else:
             vbar.grid_remove()
+            canvas.yview_moveto(0)
 
     def on_wheel(event):
-        if frm.winfo_reqheight() > canvas.winfo_height():
+        if desk.winfo_reqheight() > canvas.winfo_height():
             canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
 
-    root.bind_all("<MouseWheel>", on_wheel)
+    # The Windows ttk binding changes even a closed selector while the
+    # user is only scrolling past it. The open list has its own bindings.
+    root.unbind_class("TCombobox", "<MouseWheel>")
+    root.bind("<MouseWheel>", on_wheel)
 
     def reveal_control(event):
         widget = event.widget
-        if not str(widget).startswith(str(frm) + "."):
+        if not str(widget).startswith(str(desk) + "."):
             return
         y = widget.winfo_rooty() - canvas.winfo_rooty()
         if y < 0 or y + widget.winfo_height() > canvas.winfo_height():
-            canvas.yview_moveto((widget.winfo_rooty() - frm.winfo_rooty() - 12) / max(frm.winfo_height(), 1))
+            canvas.yview_moveto((widget.winfo_rooty() - desk.winfo_rooty() - 12) / max(desk.winfo_height(), 1))
     root.bind("<FocusIn>", reveal_control, add="+")
     source_var = tk.StringVar()
     source_box = ttk.Combobox(frm, textvariable=source_var, state="readonly", width=39)
@@ -1371,7 +1887,7 @@ def main(argv=None):
     speaker_box = ttk.Combobox(frm, textvariable=speaker_var, state="readonly", width=29)
     speaker_box.grid(row=1, column=1, sticky="ew", pady=(0, 6))
     ttk.Label(frm, text="Sonos speaker", style="Field.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=(0, 6))
-    refresh_btn = ttk.Button(frm, text="Refresh")
+    refresh_btn = ttk.Button(frm, text="↻ Refresh")
     refresh_btn.grid(row=1, column=2, sticky="ew", padx=(6, 0), pady=(0, 6))
 
     fmt_keys = list(FORMATS)
@@ -1389,24 +1905,19 @@ def main(argv=None):
     ttk.Label(frm, text="Stream format", style="Field.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 14), pady=(0, 6))
 
     saved_preset = cli_args.preset or settings.get("preset", "none")
-    if saved_preset not in PRESET_CONFIGS:
+    if cli_args.preset:
+        settings.pop("active_sound", None)
+        settings.pop("sound_controls", None)
+    if saved_preset not in dict(SOUND_CHOICES):
         saved_preset = "none"
-    preset_state = {"preset": saved_preset, "seed": int(cli_args.seed)}
-    preset_var = tk.StringVar()
-    preset_box = ttk.Combobox(frm, textvariable=preset_var, state="readonly", width=39)
-    preset_box.grid(row=3, column=1, columnspan=2, sticky="ew")
-    ttk.Label(frm, text="Analog preset", style="Field.TLabel").grid(row=3, column=0, sticky="w", padx=(0, 14))
-    preset_desc_var = tk.StringVar(value=PRESET_CONFIGS[saved_preset].description)
-    frm.rowconfigure(4, minsize=34)
-    ttk.Label(frm, textvariable=preset_desc_var, style="Hint.TLabel", wraplength=int(265 * scale)).grid(
-        row=4, column=1, columnspan=2, sticky="nw", pady=(3, 0)
-    )
-
+    dither_var = tk.BooleanVar(value=settings.get("flac_dither", True))
+    preset_state = {"preset": saved_preset, "seed": int(cli_args.seed), "flac_dither": dither_var.get()}
+    preset_state["tuning"] = Tuning.load(settings.get("sound_controls"))
     ttk.Separator(frm).grid(row=5, column=0, columnspan=3, sticky="ew", pady=(7, 9))
     levels = ttk.Frame(frm)
     levels.grid(row=6, column=0, columnspan=3, sticky="ew")
     levels.columnconfigure(0, weight=1)
-    ttk.Label(levels, text="Sonos volume", style="Field.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(levels, text="Sonos group volume", style="Field.TLabel").grid(row=0, column=0, sticky="w")
     vol_var = tk.IntVar(value=20)
     vol_label = ttk.Label(levels, text="--", style="Accent.TLabel")
     vol_label.grid(row=0, column=1, sticky="e")
@@ -1463,30 +1974,74 @@ def main(argv=None):
 
     auto_resync_var = tk.BooleanVar(value=bool(settings.get("auto_resync", True)))
     ttk.Checkbutton(
-        advanced, text="Auto-reset buffer during pauses", variable=auto_resync_var
+        advanced, text="Auto-reconnect and reset during quiet gaps", variable=auto_resync_var
     ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
-    play_btn = ttk.Button(footer, text="Play", style="Primary.TButton")
+    play_btn = FlatButton(footer, mode="play")
     play_btn.grid(row=1, column=0, sticky="ew", padx=(0, 4))
-    resync_btn = ttk.Button(footer, text="Reset buffer")
-    resync_btn.grid(row=1, column=1, sticky="ew", padx=(4, 0))
+    resync_btn = FlatButton(footer, mode="neutral", text="Reset buffer")
+    resync_btn.grid(row=1, column=1, sticky="ew", padx=(4, 4))
     resync_btn.state(["disabled"])
+
+    pin_state = {"on": bool(settings.get("topmost", False))}
+
+    def paint_pin():
+        pin_btn.set_mode(
+            "active" if pin_state["on"] else "neutral",
+            "PIN ✓" if pin_state["on"] else "PIN",
+        )
+
+    def on_pin_toggle():
+        pin_state["on"] = not pin_state["on"]
+        root.attributes("-topmost", pin_state["on"])
+        settings["topmost"] = pin_state["on"]
+        schedule_save()
+        paint_pin()
+        set_status(
+            "Pinned · window stays on top." if pin_state["on"] else "Unpinned.",
+            "ok" if pin_state["on"] else "idle",
+        )
+
+    pin_btn = FlatButton(
+        footer, mode="active" if pin_state["on"] else "neutral",
+        text="PIN ✓" if pin_state["on"] else "PIN",
+        command=on_pin_toggle, width=8,
+    )
+    pin_btn.grid(row=1, column=2, sticky="e", padx=(10, 0))
+    root.attributes("-topmost", pin_state["on"])
 
     footer.rowconfigure(2, minsize=round(43 * scale))
     status_var = tk.StringVar(value="Searching for Sonos speakers...")
-    ttk.Label(footer, textvariable=status_var, style="Status.TLabel", wraplength=int(370 * scale)).grid(
-        row=2, column=0, columnspan=2, sticky="w", pady=(8, 0)
+    status_row = ttk.Frame(footer)
+    status_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+    status_dot = tk.Canvas(
+        status_row, width=10, height=10, highlightthickness=0,
+        background=style.lookup("TFrame", "background"),
     )
+    status_dot.pack(side="left", padx=(0, 6))
+    dot_circle = status_dot.create_oval(1, 1, 9, 9, fill=accent, outline="")
+    status_label = ttk.Label(
+        status_row, textvariable=status_var, style="Status.TLabel", wraplength=int(352 * scale)
+    )
+    status_label.pack(side="left", fill="x", expand=True)
 
-    def set_status(text):
+    STATUS_TONES = {
+        "ok": UI_COLORS["ok"], "warn": UI_COLORS["warn"], "error": UI_COLORS["error"],
+        "info": accent, "idle": UI_COLORS["idle"],
+    }
+
+    def set_status(text, tone="info"):
         status_var.set(text)
+        color = STATUS_TONES.get(tone, accent)
+        status_label.config(foreground=color)
+        status_dot.itemconfigure(dot_circle, fill=color)
 
     def fmt_name():
         return current_fmt().upper()
 
-    error_label = ttk.Label(footer, textvariable=save_error, foreground="#9F361D", wraplength=int(370 * scale))
+    error_label = ttk.Label(footer, textvariable=save_error, foreground=ui.RED, wraplength=int(370 * scale))
     def display_save_error(*_):
         if save_error.get():
-            error_label.grid(row=3, column=0, columnspan=2)
+            error_label.grid(row=3, column=0, columnspan=3)
         else:
             error_label.grid_remove()
     save_error.trace_add("write", display_save_error)
@@ -1517,7 +2072,7 @@ def main(argv=None):
         update_report()
         root.clipboard_clear()
         root.clipboard_append(diagnostic.get())
-        set_status("Diagnostics copied.")
+        set_status("Diagnostics copied.", "ok")
 
     ttk.Button(advanced, text="Copy report", command=copy_report).grid(row=3, column=0, sticky="w")
     ttk.Button(advanced, text="Show device names", command=lambda: messagebox.showinfo(
@@ -1538,9 +2093,9 @@ def main(argv=None):
         if streamer.error or streamer.broadcaster.error:
             phase = "error"
         return {
-            "app": "SonosStream", "version": "1.5", "phase": phase,
+            "app": "SonosStreamFixed160", "version": APP_VERSION, "phase": phase,
             "session": streamer._ctrl.get("session"), "generation": streamer.broadcaster.gen,
-            "room": shared["room"], "format": shared["format"],
+            "room": shared["room"], "format": shared["format"], "preset": preset_state["preset"],
             "calibration": calibration, "loopback": bool(streamer.fmt.get("loopback")),
             "can_calibrate": bool(connected and streamer.fmt.get("loopback") and not (job and job.busy)
                                   and not (streamer._calibration_worker and streamer._calibration_worker.is_alive())),
@@ -1563,12 +2118,19 @@ def main(argv=None):
     def update_report():
         stats = streamer.broadcaster.stats
         info = api_state()
-        cfg = PRESET_CONFIGS[preset_state["preset"]]
-        model = "Analog bypass" if cfg.media_type == "none" else (
-            f"{cfg.label} | HP {cfg.hpf_hz:g} Hz | LP {cfg.lpf_hz:g} Hz | Wow {cfg.wow_pct:g}%")
-        diagnostic.set(f"{model}\nSonos Stream 1.5 | {info['phase']} | {fmt_name()} | {streamer.fmt.get('rate', '-')} Hz\n"
-                       f"Trims {stats['dropped_items']} | Drift drops {stats['drift_drops']} | "
-                       f"Last reconnect {state.get('reconnected', '-')}\n{chrome_status()} | "
+        preset = preset_state["preset"]
+        model = dict(SOUND_CHOICES)[preset]
+        if preset in PRESET_CONFIGS and preset != "none":
+            cfg = PRESET_CONFIGS[preset]
+            tuning = preset_state["tuning"]
+            wow = cfg.wow_pct * tuning.motion * tuning.intensity / 10000
+            model += f" | HP {cfg.hpf_hz:g} Hz | LP {cfg.lpf_hz:g} Hz | Wow {wow:.3g}%"
+            model += f" | Trim {tuning.trim:+d} dB"
+        if shared["format"] == "flac":
+            model += " | Dither " + ("on" if preset != PURE and dither_var.get() else "off")
+        diagnostic.set(f"{model}\n{APP_NAME} | {info['phase']} | {fmt_name()} | {streamer.fmt.get('rate', '-')} Hz\n"
+                       f"Trims {stats['dropped_items']} | Drops {stats['drift_drops']} | Clock {stats['clock_frames']:+d} frames\n"
+                       f"Capture gaps {streamer.fmt.get('discontinuities', 0)} | Last reconnect {state.get('reconnected', '-')}\n{chrome_status()} | "
                        f"Measurement {info['calibration']['status']}")
 
     def show_delay(value):
@@ -1611,7 +2173,7 @@ def main(argv=None):
             show_delay(delay_for(shared["format"]))
             video_on_var.set(enabled)
             clear_undo()
-            set_status("Previous delay restored.")
+            set_status("Previous delay restored.", "ok")
 
     undo_btn.config(command=undo_measurement)
 
@@ -1647,9 +2209,9 @@ def main(argv=None):
                 if api_state()["can_calibrate"]:
                     streamer.start_calibration(streamer.stop_event)
                 else:
-                    set_status("Wait for system audio to reach Sonos.")
+                    set_status("Wait for system audio to reach Sonos.", "warn")
             except RuntimeError as exc:
-                set_status(str(exc))
+                set_status(str(exc), "error")
         update_controls()
 
     def update_controls():
@@ -1684,12 +2246,42 @@ def main(argv=None):
         settings["video_on"] = shared["video_on"]
         schedule_save()
         enabled = shared["video_on"] and active_room()
-        for widget in (delay_scale, *nudge.winfo_children()):
+        for widget in (delay_scale, *nudge.winfo_children(), *fine.winfo_children()):
             if widget is not measure_btn:
                 widget.state(["!disabled"] if enabled else ["disabled"])
 
+    fine = ttk.Frame(advanced)
+    fine.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    ttk.Label(fine, text="Fine sync").pack(side="left")
+    for step in (-10, -5, 5, 10):
+        ttk.Button(fine, text=f"{step:+d} ms", width=8, style="Nudge.TButton",
+                   command=lambda ms=step: nudge_delay(ms / 1000)).pack(side="left", padx=(4, 0))
+
+    def set_dither():
+        settings["flac_dither"] = preset_state["flac_dither"] = dither_var.get()
+        schedule_save()
+        update_report()
+
+    dither_btn = ttk.Checkbutton(advanced, text="FLAC silence protection (adds dither)",
+                                variable=dither_var, command=set_dither)
+    dither_btn.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+    def refresh_sound_mode():
+        pid = preset_state["preset"]
+        fmt = shared["format"]
+        sound.description.config(text="Previewing Clean Protected. Select Return to mix to hear your settings."
+                                 if sound.selection is not None else sound_description(pid, fmt))
+        dither_btn.state(["!disabled"] if fmt == "flac" and pid != PURE else ["disabled"])
+        if pid == PURE:
+            dither_btn.grid_remove()
+        else:
+            dither_btn.grid()
+        if advanced.winfo_manager():
+            update_report()
+        root.after_idle(fit_window)
+
     for text, step in (("−0.1 s", -0.1), ("−0.05 s", -0.05), ("+0.05 s", 0.05), ("+0.1 s", 0.1)):
-        ttk.Button(nudge, text=text, width=6, style="Nudge.TButton", command=lambda s=step: nudge_delay(s)).pack(
+        ttk.Button(nudge, text=text, width=8, style="Nudge.TButton", command=lambda s=step: nudge_delay(s)).pack(
             side="left", padx=(3, 0)
         )
 
@@ -1699,6 +2291,7 @@ def main(argv=None):
         clear_undo()
         shared["format"] = fmt
         settings["format"] = fmt
+        refresh_sound_mode()
         schedule_save()
         show_delay(delay_for(fmt))
 
@@ -1714,25 +2307,29 @@ def main(argv=None):
     video_on_var.trace_add("write", on_video_toggle)
     on_video_toggle()
 
-    # --- analog preset selection
-    preset_ids = [pid for pid, _ in PRESET_CHOICES]
-    preset_labels = [label for _, label in PRESET_CHOICES]
-    preset_box["values"] = preset_labels
-    preset_box.current(preset_ids.index(saved_preset))
-
-    def on_preset_change(*_):
-        idx = preset_box.current()
-        if idx < 0:
-            return
-        pid = preset_ids[idx]
-        preset_state["preset"] = pid
-        preset_desc_var.set(PRESET_CONFIGS[pid].description)
-        if advanced.winfo_manager():
+    def change_sound(pid, tuning, persist):
+        if streamer.calibration and streamer.calibration.busy:
+            streamer.calibration.cancel("Sound changed. Measure again.")
+        previous = preset_state["preset"]
+        preset_state.update(preset=pid, tuning=tuning)
+        if persist:
+            settings["preset"] = pid
+            schedule_save()
+        if previous != pid or not persist:
+            refresh_sound_mode()
+        elif advanced.winfo_manager():
             update_report()
-        settings["preset"] = pid
-        schedule_save()
 
-    preset_box.bind("<<ComboboxSelected>>", on_preset_change)
+    sound = ui.SoundPanel(desk, PRESET_CONFIGS, SOUND_CHOICES, settings, saved_preset, change_sound, scale)
+    sound.grid(row=3 if compact else 2, column=0 if compact else 1, sticky="nsew",
+               padx=(0 if compact else 6, 0), pady=(10 if compact else 0, 0))
+    if not compact:
+        sound.editor.grid()
+        root.update_idletasks()
+        sound.rowconfigure(3, minsize=sound.editor.winfo_reqheight())
+        if saved_preset in (PURE, "none"):
+            sound.editor.grid_remove()
+    refresh_sound_mode()
 
     def on_auto_resync_toggle(*_):
         val = bool(auto_resync_var.get())
@@ -1764,7 +2361,7 @@ def main(argv=None):
             fmt_box.state(["!disabled", "readonly"])
             if not ok:
                 fmt_var.set(FORMATS[streamer.out_fmt]["label"])
-                set_status(f"Could not reset playback: {error or 'the session ended'}")
+                set_status(f"Could not reset playback: {error or 'the session ended'}", "error")
                 return
             if fmt:
                 save_format(fmt)
@@ -1783,7 +2380,7 @@ def main(argv=None):
     resync_btn.config(command=request_resync)
 
     def on_streamer_resync(target_fmt, reason):
-        if reason == "auto-pause":
+        if reason in ("auto-pause", "reconnect"):
             session = streamer.stop_event
 
             def update_status():
@@ -1798,12 +2395,17 @@ def main(argv=None):
         try:
             state["sources"] = list_sources()
         except Exception as e:
-            set_status(f"Could not list audio sources: {e}")
+            set_status(f"Could not list audio sources: {e}", "error")
             return
         labels = [s[1] for s in state["sources"]]
         source_box["values"] = labels
-        saved = settings.get("source_label")
-        source_box.current(labels.index(saved) if saved in labels else 0) if labels else None
+        index = select_source_index(
+            state["sources"], settings.get("source_id"), settings.get("source_label")
+        )
+        if index >= 0:
+            source_box.current(index)
+        else:
+            source_var.set("")
 
     # --- Sonos discovery
     def discover():
@@ -1836,15 +2438,18 @@ def main(argv=None):
             speaker_var.set("")
             on_speaker_change()
             play_btn.state(["disabled"])
-            set_status("No speakers found. Check Wi-Fi and select Refresh.")
+            set_status("No speakers found. Check Wi-Fi and select Refresh.", "warn")
             return
         selected = state["room_id"] or settings.get("speaker_id")
-        index = next((i for i, room in enumerate(found) if room[2] == selected), None)
-        if index is None:
-            saved = settings.get("speaker")
-            index = labels.index(saved) if saved in labels else 0
+        index = select_room_index(found, selected, settings.get("speaker"))
+        if index < 0:
+            speaker_var.set("")
+            on_speaker_change()
+            set_status("Select a Sonos room before playback.", "warn")
+            schedule_save()
+            return
         speaker_box.current(index)
-        set_status("Ready · Select Play to stream.")
+        set_status("Ready · Select Play to stream.", "ok")
         on_speaker_change()
         schedule_save()
 
@@ -1860,7 +2465,7 @@ def main(argv=None):
             vol_var.set(value)
             vol_label.config(text=f"{value}%")
         if failed:
-            set_status("Could not change volume. Check the speaker.")
+            set_status("Could not change volume. Check the speaker.", "error")
 
     def volume_request(ip, seq, value=None):
         failed = False
@@ -1891,6 +2496,7 @@ def main(argv=None):
         ip = current_speaker_ip()
         state["room_id"] = state["speakers"][speaker_box.current()][2] if ip else ""
         shared["room"] = speaker_var.get()
+        header.select(ip, state["room_id"])
         clear_undo()
         show_delay(delay_for(shared["format"]))
         on_video_toggle()
@@ -1909,7 +2515,7 @@ def main(argv=None):
 
     def nudge_volume(step):
         if vol_label.cget("text") == "--":
-            set_status("Wait for the speaker volume or use the slider.")
+            set_status("Wait for the speaker volume or use the slider.", "warn")
             return
         v = min(max(int(round(vol_var.get())) + step, 0), 100)
         vol_var.set(v)
@@ -1933,10 +2539,11 @@ def main(argv=None):
         ip = current_speaker_ip()
         idx = source_box.current()
         if not ip or idx < 0:
-            set_status("Select both an audio source and a speaker.")
+            set_status("Select both an audio source and a speaker.", "warn")
             return
         source_id, source_label = state["sources"][idx]
         room = speaker_var.get()
+        speaker_uid = active_room()
         fmt = current_fmt()
         auto_resync = bool(auto_resync_var.get())
         state["transition"] = "starting"
@@ -1954,16 +2561,17 @@ def main(argv=None):
                     auto_resync=auto_resync,
                     on_resync=on_streamer_resync,
                     speaker_ip=ip,
+                    speaker_uid=speaker_uid,
                 )
             except Exception as e:
                 streamer.stop()
                 root.after(0, failed, str(e))
             else:
-                root.after(0, started, source_label, room)
+                root.after(0, started, source_id, source_label, room)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def started(source_label, room):
+    def started(source_id, source_label, room):
         state.update(
             playing=True,
             room=room,
@@ -1976,14 +2584,14 @@ def main(argv=None):
         if state["closing"]:
             stop_playback()
             return
-        settings.update(source_label=source_label, speaker=room, speaker_id=active_room())
+        settings.update(source_id=source_id, source_label=source_label, speaker=room, speaker_id=active_room())
         show_delay(delay_for(shared["format"]))
         schedule_save()
-        play_btn.config(text="Stop")
+        play_btn.set_mode("stop")
         play_btn.state(["!disabled"])
         resync_btn.state(["!disabled"])
         fmt_box.state(["!disabled", "readonly"])
-        set_status(f'Playing on "{speaker_var.get()}" ({fmt_name()}).')
+        set_status(f'Playing on "{speaker_var.get()}" ({fmt_name()}).', "ok")
         watchdog(streamer.stop_event)
 
     def enable_start_controls():
@@ -1999,9 +2607,9 @@ def main(argv=None):
             return
         enable_start_controls()
         resync_btn.state(["disabled"])
-        set_status(f"Failed to start: {error}")
+        set_status(f"Failed to start: {error}", "error")
 
-    def stop_playback(status="Stopped."):
+    def stop_playback(status="Stopped.", tone="idle"):
         state.update(playing=False, transition="stopping", switch=False)
         measure_btn.state(["disabled"])
         for widget in (play_btn, resync_btn, fmt_box):
@@ -2014,10 +2622,10 @@ def main(argv=None):
             if state["closing"]:
                 root.destroy()
                 return
-            play_btn.config(text="Play")
+            play_btn.set_mode("play")
             fmt_var.set(FORMATS[shared["format"]]["label"])
             enable_start_controls()
-            set_status(status)
+            set_status(status, tone)
 
         def work():
             streamer.stop()
@@ -2030,7 +2638,7 @@ def main(argv=None):
             return
         err = streamer.error or getattr(streamer.broadcaster, "error", None)
         if err:
-            stop_playback(err)
+            stop_playback(err, "error")
             return
         now = time.time()
         if streamer.broadcaster.receiving():
@@ -2038,18 +2646,24 @@ def main(argv=None):
                 state["reconnected"] = datetime.now().strftime("%H:%M:%S")
             state["last_client"] = now
             if (state["warned"] or not state.get("confirmed")) and not state["switch"]:
-                set_status(f'Playing · {speaker_var.get()} · {fmt_name()}')
+                set_status(f'Playing · {speaker_var.get()} · {fmt_name()}', "ok")
                 state.update(warned=False, confirmed=True)
         elif not state["switch"]:
             if streamer.calibration and streamer.calibration.busy:
                 streamer.calibration.cancel("Sonos disconnected. Previous delay kept.")
             state["warned"] = True
             if streamer.broadcaster.source_changed:
-                set_status("Sonos changed source. Select Stop to end this session.")
+                set_status("Sonos changed source. Select Stop to end this session.", "warn")
+            elif streamer.broadcaster.transport_state in ("PAUSED_PLAYBACK", "STOPPED"):
+                set_status("Sonos paused or stopped. Resume on Sonos or select Reset buffer.", "warn")
+            elif not streamer.auto_resync:
+                set_status("Waiting for Sonos. Select Reset buffer to reconnect.", "warn")
+            elif streamer.broadcaster.reconnect_attempts == len(ReconnectPolicy.delays):
+                set_status("Last reconnect attempt. If playback stays silent, select Reset buffer.", "warn")
             elif state["last_client"]:
-                set_status("Reconnecting · Video sync suspended")
+                set_status("Reconnecting · Video sync suspended", "warn")
             elif now - state["started_at"] > 20:
-                set_status("No audio request from Sonos. Check Wi-Fi and Windows Firewall.")
+                set_status("No audio request from Sonos. Check Wi-Fi and Windows Firewall.", "error")
             else:
                 set_status("Waiting for Sonos to receive audio...")
         apply_calibration()
@@ -2064,11 +2678,12 @@ def main(argv=None):
         elif state["transition"] is None:
             root.destroy()
 
-    for key, step in (("<Left>", -0.05), ("<Right>", 0.05), ("<Shift-Left>", -0.10), ("<Shift-Right>", 0.10)):
+    for key, step in (("<Left>", -0.005), ("<Right>", 0.005), ("<Shift-Left>", -0.010), ("<Shift-Right>", 0.010)):
         delay_scale.bind(key, lambda event, delta=step: (nudge_delay(delta), "break")[1])
     for key, step in (("<Left>", -1), ("<Right>", 1), ("<Shift-Left>", -5), ("<Shift-Right>", 5)):
         vol_scale.bind(key, lambda event, delta=step: (nudge_volume(delta), "break")[1])
     root.bind_class("TButton", "<Return>", lambda event: event.widget.invoke())
+    play_btn.bind("<Return>", lambda event: play_btn.invoke())
     play_btn.config(command=toggle)
     refresh_btn.config(command=discover)
     speaker_box.bind("<<ComboboxSelected>>", on_speaker_change)
@@ -2087,4 +2702,23 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    log_event(f"START {APP_NAME} pid={os.getpid()} exe={sys.executable}")
+    try:
+        main()
+    except Exception as exc:
+        log_event("FATAL\n" + traceback.format_exc())
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            dialog_root = tk.Tk()
+            dialog_root.withdraw()
+            messagebox.showerror(
+                APP_NAME,
+                f"Startup failed: {exc}\n\nDetails were written to:\n{APP_LOG}",
+                parent=dialog_root,
+            )
+            dialog_root.destroy()
+        except Exception:
+            pass
+        raise
+    log_event("EXIT")

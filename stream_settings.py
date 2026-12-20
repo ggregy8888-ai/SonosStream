@@ -7,6 +7,10 @@ from pathlib import Path
 import tempfile
 
 
+AMBIGUOUS_NAMES_KEY = "legacy_ambiguous_names"
+UID_MAP_KEY = "legacy_uid_map"
+
+
 def load(path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -14,15 +18,31 @@ def load(path):
         return {}
     if not isinstance(data, dict):
         return {}
-    for key in ("format", "preset", "source_label", "speaker", "speaker_id"):
+    for key in ("format", "preset", "source_id", "source_label", "speaker", "speaker_id"):
         if not isinstance(data.get(key), str):
             data.pop(key, None)
-    for key in ("video_on", "auto_resync"):
+    for key in ("video_on", "auto_resync", "flac_dither"):
         if type(data.get(key)) is not bool:
             data.pop(key, None)
     for key in ("profiles", "video_calibrations_ms"):
         if not isinstance(data.get(key), dict):
             data[key] = {}
+    ambiguous = data.get(AMBIGUOUS_NAMES_KEY)
+    if not isinstance(ambiguous, dict):
+        data[AMBIGUOUS_NAMES_KEY] = {}
+    else:
+        data[AMBIGUOUS_NAMES_KEY] = {
+            name: True for name, marked in ambiguous.items()
+            if isinstance(name, str) and marked is True
+        }
+    uid_map = data.get(UID_MAP_KEY)
+    if not isinstance(uid_map, dict):
+        data[UID_MAP_KEY] = {}
+    else:
+        data[UID_MAP_KEY] = {
+            name: uid for name, uid in uid_map.items()
+            if isinstance(name, str) and isinstance(uid, str) and name and uid
+        }
     return data
 
 
@@ -68,14 +88,51 @@ def store(data, uid, fmt, item):
 
 
 def migrate(data, rooms):
+    """Migrate only unambiguous legacy names or an explicit persistent UID mapping.
+
+    Once duplicate names are observed, their marker survives offline rooms, restarts,
+    and later discovery results. Legacy values are removed only after actually being
+    copied to a profile, never merely because the other duplicate is offline.
+    """
     legacy = data.get("video_calibrations_ms", {})
+    if not isinstance(legacy, dict):
+        return
+    ambiguous = data.get(AMBIGUOUS_NAMES_KEY)
+    if not isinstance(ambiguous, dict):
+        ambiguous = data[AMBIGUOUS_NAMES_KEY] = {}
+    uid_map = data.get(UID_MAP_KEY)
+    if not isinstance(uid_map, dict):
+        uid_map = data[UID_MAP_KEY] = {}
+
     names = [name for name, _, _ in rooms]
-    for name, _, uid in rooms:
-        old = legacy.get(name)
-        if names.count(name) != 1 or not isinstance(old, dict):
+    for name in set(names):
+        if names.count(name) > 1:
+            ambiguous[name] = True
+
+    for name, old in list(legacy.items()):
+        if not isinstance(old, dict):
             continue
-        for fmt, ms in old.items():
+        matches = [uid for room_name, _, uid in rooms if room_name == name]
+        mapped = uid_map.get(name)
+        if len(matches) > 1:
+            ambiguous[name] = True
+            if mapped not in matches:
+                continue
+            uid = mapped
+        elif len(matches) == 1:
+            uid = matches[0]
+            if mapped is not None and mapped != uid:
+                continue
+            if ambiguous.get(name) is True and mapped != uid:
+                continue
+        else:
+            continue
+
+        for fmt in list(old):
+            ms = old[fmt]
             if fmt in ("wav", "flac", "mp3") and type(ms) is int and 0 <= ms <= 5000:
                 if profile(data, uid, fmt)["source"] == "default":
                     store(data, uid, fmt, {"base_ms": ms, "offset_ms": 0, "source": "legacy"})
-        legacy.pop(name, None)
+                    old.pop(fmt, None)
+        if not old:
+            legacy.pop(name, None)

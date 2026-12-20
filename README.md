@@ -1,12 +1,14 @@
-# Sonos Stream 1.5
+# Sonos Stream Fixed 1.6.0
 
 Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audio**, choose your room and press **Play**. Start with **16-bit WAV** for video. You can also stream **24-bit FLAC** or **320 kbps MP3**, or select a microphone or line input.
 
-[Download ZIP](https://github.com/ggregy8888-ai/SonosStream/archive/refs/heads/main.zip) · [Install or update](#installation) · [Sync Chrome video](#sync-chrome-video) · [Analog presets](#analog-presets)
+[Fixed launch and recovery](README-FIXED.md) · [Install or update](#installation) · [Sync Chrome video](#sync-chrome-video) · [Analog presets](#analog-presets)
 
 **Watching YouTube?** Sonos buffers audio, so the picture can arrive first. The optional Chrome extension holds back the picture to match your room. It leaves Windows audio alone. This is useful for watching video, but the speaker delay still matters for games and live monitoring.
 
-**Already using 1.5?** This fix keeps the same version number. After updating the files, click **Reload** in `chrome://extensions` and refresh your video tabs. The updated popup shows status only. Use **Measure delay** in the Windows app.
+**Version 1.6.0 runs separately.** Use **Start.bat** for portable playback with existing Python packages. No setup is performed. Settings, logs, shortcuts, installed files and the Chrome connection are independent from 1.5.2. Use only one controller per room and only one video extension per tab. Disable the older extension before loading this one.
+
+**For transparent PCM** select **Pure Digital** in **Sound Studio** and WAV or FLAC. Clean Protected remains the default. See [audio details and limits](README-FIXED.md).
 
 ## What's changed since the first build
 
@@ -17,34 +19,38 @@ Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audi
 | [1.4](https://github.com/ggregy8888-ai/SonosStream/commit/fa2a282) | Added microphone calibration from Chrome, refined preset descriptions and improved drift control, video buffering and playback handoff when another source takes over. |
 | [1.5](https://github.com/ggregy8888-ai/SonosStream/commit/b431f3a) | Separate measurements and manual adjustments for each room and format. Measure, cancel or undo in the desktop app. The Chrome popup is read-only. Added compact controls, diagnostics and a Windows installer with rollback. |
 
-**Latest 1.5 fix:** Changing a nonzero delay used to clear the video buffer on every adjustment. Chrome now keeps the queued frames. Increasing the delay can briefly hold the picture while the buffer fills. Decreasing it skips ahead. Set the delay to zero to return to the original picture.
+**1.6.0** adds Sound Studio with eight live controls, seven new analog profiles, saved sounds and stereo meters. The header shows battery and Trueplay information when available. The window uses one column on smaller screens.
+
+**1.5.2** added Pure Digital, smooth clock correction and gap joins in processed modes, one MP3 encoder per connection, checks before restarting Sonos, bounded reconnection, exact frame scheduling and 5/10 ms adjustments.
+
+**Earlier 1.5.1 fixes:** Low/VFR frame-rate adaptation, stale Chrome overlay release, acknowledged encoder resync, persistent legacy-name ambiguity markers, transactional shortcut stamps, short-block preset crossfades, stable audio source IDs, and rotating/rate-limited diagnostics. Delay tuning still retains queued frames; increasing the delay can briefly hold the picture and decreasing it skips ahead.
 
 Version numbers follow the bundled extension. The first public commit includes extension 1.1.
 
 ## Installation
 
-1. Extract the ZIP, close Sonos Stream and run **`install.bat`**. It uses Python 3.10+ or tries to install Python 3.12 via winget. If prompted, run setup again after Python finishes installing.
-2. Press **1** to launch **Sonos Stream** or **2** to locate the desktop shortcut. You can also launch it from the Start menu. The PC and speaker need to be on the same local network. If Windows Firewall prompts, allow Python on your trusted private network.
+1. Extract the ZIP, close Sonos Stream Fixed and run **`install.bat`**. It uses Python 3.10+ or tries to install Python 3.12 via winget. If prompted, run setup again after Python finishes installing.
+2. Press **1** to launch **Sonos Stream Fixed 1.6.0** or **2** to locate the desktop shortcut. You can also launch it from the Start menu. The PC and speaker need to be on the same local network. If Windows Firewall prompts, allow Python on your trusted private network.
 3. Choose the **System audio** device your applications use, a Sonos room and **WAV**. Press **Play**. For audio alone, setup is complete.
 
-**Updating from a portable copy?** Run `install.bat` once to move to a managed installation under `%LOCALAPPDATA%\Programs\SonosStream`. The shortcut now points there. If you use Chrome, switch the extension to the installed folder below before moving or deleting the download. Keeping the portable setup is also possible. Its shortcut depends on the original folder.
+**Updating from a portable copy?** Run `install.bat` once to move to a managed installation under `%LOCALAPPDATA%\Programs\SonosStreamFixed160`. The shortcut now points there. If you use Chrome, switch the extension to the installed folder below before moving or deleting the download. Keeping the portable setup is also possible. Its shortcut depends on the original folder.
 
-**Running setup again** checks the existing installation and refreshes both shortcuts. If the files match and verification passes, setup skips package installation and keeps your rollback version. To force a rebuild, close the app and run `install.bat repair` from the extracted download. Check `%LOCALAPPDATA%\Programs\SonosStream\setup.log` for installer errors.
+**Running setup again** checks the existing installation and refreshes both shortcuts. If the files match and verification passes, setup skips package installation and keeps your rollback version. To force a rebuild, close the app and run `install.bat repair` from the extracted download. Check `%LOCALAPPDATA%\Programs\SonosStreamFixed160\setup.log` for installer errors.
 
-**Future updates:** Close the app and run `install.bat` from the new download. Setup keeps one previous managed installation. User settings stay under `%APPDATA%\SonosStream`. The app backs up older settings before migrating them and saves changes via a temporary file.
+**Future updates:** Close the app and run `install.bat` from the new download. Setup keeps one previous managed installation. User settings stay under `%APPDATA%\SonosStreamFixed160`. The app backs up older settings before migrating them and saves changes via a temporary file.
 
 ## Sync Chrome video
 
-1. Open `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**. When migrating, remove the old unpacked copy first. Select this folder for managed installations:
+1. Open `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**. When migrating, disable the old unpacked copy first. Select this folder for managed installations:
 
    ```text
-   %LOCALAPPDATA%\Programs\SonosStream\chrome-extension
+   %LOCALAPPDATA%\Programs\SonosStreamFixed160\chrome-extension
    ```
 
-   For manual installs, choose `chrome-extension` inside your project folder. On later updates, click **Reload** on the extension card, check for **1.5** and refresh open video tabs.
+   For manual installs, choose `chrome-extension` inside your project folder. On later updates, click **Reload** on the extension card, check for **1.6.0** and refresh open video tabs.
 2. Start **System audio** playback to Sonos. Pause other audio, place the Windows default microphone near the speaker and select **Measure delay** in the Windows app. Expect three short tones over about 20 seconds. The desktop app uses the microphone for this measurement and keeps the recording in memory. Use **Cancel** in the desktop app to stop the measurement.
 3. A successful measurement turns on sync for the selected room and format. A weak, inconsistent or out-of-range result leaves the previous delay in place. If lips move before you hear the words, increase the delay. If the voice comes first, decrease it.
-4. For example, **1,240 ms measured + 50 ms adjustment = 1,290 ms applied**. **Undo measurement** restores the previous setting until the next edit. Open **Advanced & diagnostics** for the full slider, automatic buffer reset and a diagnostic report you can copy.
+4. For example, **1,240 ms measured + 50 ms adjustment = 1,290 ms applied**. **Undo measurement** restores the previous setting until the next edit. Open **Advanced & diagnostics** for the slider, fine adjustments of 5 or 10 ms, automatic recovery and a report you can copy. Remeasure after changing sound mode if needed. Profiles are shared across modes for each room and format.
 
 The popup shows the desktop connection, room, format, video sync and extension version. Video delay appears only while the active tab is drawing delayed frames. The desktop app checks for recent audio delivery to the current receiver. This is a network check. Only an acoustic test can tell you when sound reaches your seat.
 
@@ -54,27 +60,50 @@ The popup shows the desktop connection, room, format, video sync and extension v
 - **Video looks softer?** The extension limits estimated frame storage to 128 MiB per page frame. Longer delays and higher frame rates can reduce resolution. The popup reports the drawn frame size.
 - **Netflix or other protected video?** Video sync requires access to the frames. The extension skips encrypted players, so Netflix video sync is unsupported.
 - **Drift after a long session?** Try **Reset buffer**. It briefly reopens the stream. Recheck the delay after changing rooms or formats. Network conditions and device buffering affect the result.
-- **Audio works but sync is unavailable?** The extension talks to a local control API on `127.0.0.1`, ports 8765 through 8768. If all four are busy, audio can continue without video sync.
+- **Audio works but sync is unavailable?** The extension talks to a local control API on `127.0.0.1`, ports 8785 through 8788. If all four are busy, audio can continue without video sync.
 
 ## Analog presets
 
-Choose **None** for clean playback. All six effects are generated in software without recorded noise loops.
+Use **Clean Protected** for peak protection or **Pure Digital** for an unprocessed signal. Choose one of 13 analog profiles in **Sound Studio**. The app generates the effects without recorded noise loops.
 
 | Vinyl | Cassette |
 | --- | --- |
 | Mint LP · light surface noise | Fresh Type II · low hiss, no dropouts |
 | Classic · lightly used LP with more surface noise | Lightly Worn Type I · more hiss and pitch movement |
 | Worn & Warped LP · repeating scratch and stronger pitch variation | Worn Lo-Fi Tape · reduced treble and frequent dropouts |
+| Audiophile | Metal Type IV |
+| Warm | Studio |
+| Vintage | Walkman |
+
+**Reel-to-Reel** adds smooth tape compression, a broad bass lift and slow pitch drift. For a subtle starting point, choose **Vinyl: Warm**, set **Effect mix** to 50% and reduce **Surface noise** and **Crackle** to taste.
 
 Vinyl processing narrows the stereo image at low frequencies while keeping more of the centered bass. Tape presets use a low-frequency boost, hiss and speed variation. These are listening profiles. Tape type alone does not determine wear. See [the model and measured responses](ANALOG_MODEL.md) for filter settings and physical limitations.
+
+### Adjust and save a sound
+
+- **Effect mix** blends the preset into a delay-aligned dry signal. **Warmth** adjusts the low end by up to 6 dB in either direction. **Saturation** adjusts coloration. **Match saturation level** compensates for gain changes in the saturation stage.
+- Adjust **Surface noise** separately from **Crackle** on vinyl. Tape profiles have **Tape hiss** and, where modeled, **Dropouts**. **Wow / flutter** changes the pitch movement. Enable **Mute noise and crackle in silence** to fade the simulated noise during pauses.
+- **Stereo width** runs from mono through normal (100%) to wide (150%). **Output trim** adjusts the outgoing signal from -12 to +3 dB. Width, trim and peak protection still apply at zero effect mix. **Protect peaks** is on by default.
+- **Compare dry** temporarily switches to Clean Protected. **Return to mix** brings back your settings. Allow for the Sonos playback delay. Double-click a slider for its factory value. **Reset** reloads the selected profile.
+- Use **Save as** before moving to another preset to keep your edits. Saved sounds appear at the end of the selector. **Delete** removes only the selected user preset.
+
+### Reading the meters
+
+The bars show sample peaks in dBFS for left and right. The white marks show RMS with 300 ms smoothing. **True Peak** holds the largest estimated peak across both channels in dBTP. Click the meter to reset. **OVER** indicates an estimated intersample overshoot and **CLIP** indicates samples outside the encoding range. Lower Output trim or the source level and check again. The meter measures PCM before encoding, so it cannot show MP3 decoding peaks, speaker processing or room volume.
+
+### Move 2 and Auto Trueplay
+
+Select the room to see the physical speaker's battery percentage and power source when reported. The app refreshes about every 30 seconds. A dash means no reading. A dock or USB connection alone does not confirm active charging.
+
+The Trueplay indicator reflects the general calibration state when available. To check **Auto Trueplay**, enable the microphone on your Move 2 and open the Sonos mobile app. Go to **Settings**, choose the speaker under **Your System**, then open **Sound > Trueplay**. The desktop **Auto Trueplay guide** opens instructions and a link to [Sonos support](https://support.sonos.com/en/article/automatic-trueplay-tm).
 
 ## Rollback, removal and manual setup
 
 Close the app. Run `install.bat rollback` to return to the previous managed version, or `install.bat uninstall` to remove the installation after confirmation. A portable copy is outside the rollback history. If the download is gone, choose one of these PowerShell commands:
 
 ```powershell
-py -3 "$env:LOCALAPPDATA\Programs\SonosStream\setup_windows.py" rollback
-py -3 "$env:LOCALAPPDATA\Programs\SonosStream\setup_windows.py" uninstall
+py -3 "$env:LOCALAPPDATA\Programs\SonosStreamFixed160\setup_windows.py" rollback
+py -3 "$env:LOCALAPPDATA\Programs\SonosStreamFixed160\setup_windows.py" uninstall
 ```
 
 Reload the extension and video tabs after rollback. Remove the extension separately after uninstall. Windows keeps your preferences and system Python.
@@ -90,8 +119,9 @@ Use `python` in place of `py -3` if needed. `check_rates.py` lists native loopba
 
 ## CLI usage and tests
 
-Launch desktop app with preset and format preselected:
+Launch the desktop app with sound mode and format preselected:
 ```powershell
+py -3 sonos_stream.pyw --format flac --preset pure
 py -3 sonos_stream.pyw --format wav --preset vinyl_classic --seed 42
 ```
 
@@ -103,7 +133,7 @@ py -3 analog_presets.py input.wav output.wav --preset cassette_type1 --seed 42
 Run the test suite:
 ```powershell
 py -3 -m pip install pytest
-py -3 -m pytest tests -v
+py -3 -m pytest tests -v -p no:cacheprovider
 ```
 
 ---

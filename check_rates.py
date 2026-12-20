@@ -6,7 +6,6 @@ import traceback
 import warnings
 from importlib.machinery import SourceFileLoader
 
-warnings.filterwarnings("ignore")
 here = os.path.dirname(os.path.abspath(__file__))
 ss = SourceFileLoader("sonos_stream", os.path.join(here, "sonos_stream.pyw")).load_module()
 import numpy as np
@@ -23,8 +22,12 @@ for mic in sc.all_microphones(include_loopback=True):
     try:
         rate = ss.device_rate(mic)
         used = rate or ss.SAMPLE_RATE
-        with mic.recorder(samplerate=used, channels=2, blocksize=ss.BLOCK_FRAMES) as rec:
-            d = rec.record(numframes=used // 4)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r".*buffer discontinuities.*", category=UserWarning, module=r"soundcard(\.|$)"
+            )
+            with mic.recorder(samplerate=used, channels=2, blocksize=ss.BLOCK_FRAMES) as rec:
+                d = rec.record(numframes=used // 4)
         peak = float(np.abs(d).max()) if d.size else 0.0
         lines.append(
             f"{mic.name}: device_rate={rate} -> capture {used} Hz, device channels {mic.channels}, "

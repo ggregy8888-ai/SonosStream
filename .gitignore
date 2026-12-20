@@ -17,3 +17,6 @@ stream_log.txt
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Local speaker probe output
+probe_trueplay.json

@@ -1,6 +1,24 @@
 # How the analog presets relate to the physical media
 
-Sonos Stream starts with decoded PCM from Windows or a WAV file. The analog presets model selected audible properties of vinyl and cassette playback. Their settings describe a listening profile for each medium and condition. The numbers below are the app's coefficients and signal measurements. Real copies also depend on mastering, transport, alignment, condition and playback equipment.
+Sonos Stream Fixed starts with decoded PCM from Windows or a WAV file. The analog presets model selected audible properties of vinyl, cassette and open-reel playback. Their settings describe a listening profile for each medium and condition. The numbers below are the app's coefficients and signal measurements. Real copies also depend on mastering, transport, alignment, condition and playback equipment.
+
+## Live signal controls and measurement
+
+The original six profiles are detailed below. Seven more profiles use the following settings. Frequencies are nominal filter cutoffs and the noise targets describe the generators before the user controls.
+
+| Profile | High-pass (Hz) | Low-pass (Hz) | Wow (%) | Noise target (dBFS) |
+| --- | ---: | ---: | ---: | ---: |
+| Vinyl Audiophile | 18 | 19300 | 0.035 | -77 |
+| Vinyl Warm | 21 | 16000 | 0.11 | -66 |
+| Vinyl Vintage | 35 | 12500 | 0.30 | -55 |
+| Cassette Metal Type IV | 23 | 18400 | 0.065 | -69 |
+| Cassette Studio | 24 | 16800 | 0.045 | -66 |
+| Cassette Walkman | 55 | 11500 | 0.33 | -51 |
+| Reel-to-Reel | 19 | 19500 | 0.027 | -72 |
+
+Reel-to-Reel uses an arctangent saturation curve, no treble pre-emphasis and a broad 1.6 dB lift at 48 Hz. The live controls interpolate changes across a block. Saturation blends the shaped signal with a delayed linear path. The effect mix aligns the dry signal to the oversampling filter and uses a shared transport delay. Motion scales with the mix. Width and output gain follow that mix.
+
+The live meter observes the output of the DSP before PCM conversion and encoding. It estimates intersample peaks with the example four-phase FIR filter from [ITU-R BS.1770-5, Annex 2](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.1770-5-202311-I%21%21PDF-E.pdf), retaining eleven prior samples per channel across blocks. The display holds the greater of the interpolated and sample peaks. Sample protection operates separately. No loudness normalization or true-peak limiting is implied.
 
 ## Why the bass differs
 
@@ -8,7 +26,7 @@ Sonos Stream starts with decoded PCM from Windows or a WAV file. The analog pres
 
 A stereo LP has two groove walls at 45 degrees. Lateral stylus motion represents the channel sum, and vertical motion represents the channel difference. Strong low-frequency difference information can demand large vertical excursions. Some cuts use an elliptical equalizer to narrow stereo bass and retain more of the center signal. The crossover is a mastering choice. [Groove geometry and cutting limits](https://symposium.music.org/index.php?id=7733&option=com_content&view=article) [Mastering practice](https://makingvinyl.com/mastering-for-vinyl-tips-for-digital-mastering-engineers/)
 
-Sonos Stream first applies a fourth-order high-pass filter to both channels. It then computes `Mid = (L + R) / 2` and `Side = (L - R) / 2`, applies a second-order Butterworth high-pass filter to Side, and reconstructs `L = Mid + Side` and `R = Mid - Side`. Before the later effects, the Mid response is the common high-pass response, and the Side response is the product of the common and Side high-pass responses. A centered kick drum at 50 Hz goes through the first filter and skips the Side filter. A wide 50 Hz bass part loses much of its left-right difference. The Side cutoff denotes a gradual transition into narrower bass.
+Sonos Stream Fixed first applies a fourth-order high-pass filter to both channels. It then computes `Mid = (L + R) / 2` and `Side = (L - R) / 2`, applies a second-order Butterworth high-pass filter to Side, and reconstructs `L = Mid + Side` and `R = Mid - Side`. Before the later effects, the Mid response is the common high-pass response, and the Side response is the product of the common and Side high-pass responses. A centered kick drum at 50 Hz goes through the first filter and skips the Side filter. A wide 50 Hz bass part loses much of its left-right difference. The Side cutoff denotes a gradual transition into narrower bass.
 
 RIAA is a complementary recording and replay EQ. Cutting reduces bass and raises treble. The phono stage applies the inverse curve to restore the intended tonal balance. Its three main time constants are 3180, 318 and 75 microseconds, corresponding to approximately 50, 500 and 2122 Hz. The ideal replay transfer is `H(s) = K (1 + 0.000318 s) / ((1 + 0.003180 s) (1 + 0.000075 s))`, with gain `K` chosen for unity at 1 kHz. The complementary recording curve is its reciprocal. Both channels receive this EQ. The elliptical EQ operates on the channel difference. The app receives line-level digital audio. Its program EQ uses the filters in the table below, and the low-mid pop shape is inspired by a phono transient. [Stanley Lipshitz, On RIAA Equalization Networks](https://aes.org/publications/elibrary/elibrary-page/?id=3197) [RIAA recording and replay curves](https://stereophile.com/content/cut-and-thrust-riaa-lp-equalization)
 
@@ -22,7 +40,7 @@ Actual cassette replay equalization commonly pairs a 3180-microsecond low-freque
 
 CD audio stores two 16-bit PCM channels sampled at 44.1 kHz. Center and stereo bass are represented as samples, with no groove excursion or tape head in the signal's storage path. A CD release can still have its own mastering EQ. The format also allows optional 50/15-microsecond emphasis to be compensated on replay. [IEC 60908](https://webstore.iec.ch/en/publication/3885) [SBE Compact Disk Recording and Reproduction](https://sbe.org/handbook/fundamentals/Audio/Audio-Compact_Disk.pdf#page=1)
 
-**Off** bypasses the analog preset DSP. In live streaming the shared soft-knee peak limiter still operates above about -1 dBFS. The selected codec and Windows capture rate determine the stream format, so Off is the project's digital reference.
+**Clean Protected** (preset "none") bypasses the analog effects but retains the soft-knee limiter above about -1 dBFS. **Pure Digital** (live preset "pure") also bypasses this limiter, the clock interpolator and FLAC dither. WAV and FLAC still convert to their output bit depths. MP3 remains lossy. See README-FIXED.md for the limits of this reference.
 
 ### Calculated bass response at 48 kHz
 
@@ -69,6 +87,6 @@ For cassette the signal order is input high-pass, head bump, saturation between 
 
 ## Interpreting the settings
 
-Both media families use RMS compensation after saturation, with a gain ceiling of +6 dB. The WAV processor measures RMS across the input clip. The streaming processor normally adapts its gain over roughly 50 ms, carries filter and delay state across blocks, and crossfades over 10 ms when switching presets. The seeded artifact generators follow the same setting ranges in both modes, with different random event sequences.
+By default all analog profiles use RMS compensation after saturation, with a gain ceiling of +6 dB. The WAV processor measures RMS across the input clip. The streaming processor normally adapts its gain over roughly 50 ms, carries filter and delay state across blocks, and crossfades over 10 ms when switching presets. The seeded artifact generators follow the same setting ranges in both modes, with different random event sequences.
 
 An LP cutoff or tape boost describes a filter stage. A noise target describes a generator. A wow or wear value controls an effect. These are individually testable model parameters. Physical records and tapes vary across pressings, formulations, decks and storage conditions. A measured capture of a particular copy and playback setup would be the reference for matching that hardware.

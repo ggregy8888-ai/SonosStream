@@ -1,5 +1,6 @@
 """Per-user Windows installer. Keeps one working release for rollback."""
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -11,9 +12,10 @@ import uuid
 import venv
 
 SOURCE = Path(__file__).resolve().parent
-FILES = ("setup_windows.py", "sonos_stream.pyw", "analog_presets.py", "analog_artifacts.py", "stream_settings.py",
+FILES = ("setup_windows.py", "sonos_stream.pyw", "analog_presets.py", "analog_artifacts.py", "stream_settings.py", "stream_clock.py",
+         "studio.py", "studio_ui.py", "speaker_status.py", "level_meter.py",
          "latency_calibration.py", "measure_latency.py", "measure_latency.bat", "check_rates.py",
-         "requirements.txt", "README.md", "README.txt", "LICENSE", "ANALOG_MODEL.md")
+         "requirements.txt", "README.md", "README.txt", "README-FIXED.md", "LICENSE", "ANALOG_MODEL.md")
 
 def shell_folder(csidl):
     import ctypes
@@ -37,30 +39,94 @@ def make_link(folder, path):
 
 
 def shortcut(root, name):
+    pairs = []
     for csidl, filename in ((0x10, "shortcut.sha256"), (0x02, "start-menu.sha256")):
-        path = shell_folder(csidl) / "Sonos Stream.lnk"
-        update_link(root, name, path, root / filename)
+        path = shell_folder(csidl) / "Sonos Stream Fixed 1.6.0.lnk"
+        stamp = root / filename
+        verify_link_owner(path, stamp)
+        pairs.append((path, stamp))
+    for path, stamp in pairs:
+        update_link(root, name, path, stamp)
+
+
+def verify_link_owner(path, stamp):
+    if not path.exists() and not stamp.exists():
+        return
+    if (not path.is_file() or not stamp.is_file() or
+            hashlib.sha256(path.read_bytes()).hexdigest() != stamp.read_text(encoding="utf-8").strip()):
+        raise RuntimeError(f"Shortcut ownership mismatch. Preserved: {path}")
 
 
 def update_link(root, name, path, stamp):
-    import hashlib
+    """Update a shortcut and its ownership stamp as one recoverable transaction."""
+    verify_link_owner(path, stamp)
 
     if not name:
-        if path.exists() and stamp.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == stamp.read_text():
+        if not path.exists() and not stamp.exists():
+            return
+        link_data = path.read_bytes()
+        stamp_data = stamp.read_bytes()
+        try:
             path.unlink()
-        stamp.unlink(missing_ok=True)
+            stamp.unlink()
+        except Exception as exc:
+            try:
+                if not path.exists():
+                    path.write_bytes(link_data)
+                if not stamp.exists():
+                    stamp.write_bytes(stamp_data)
+            except Exception as rollback:
+                raise RuntimeError(f"Shortcut cleanup and rollback failed: {path}, {stamp}") from rollback
+            raise RuntimeError("Shortcut cleanup failed; the original pair was restored.") from exc
         return
+
     folder = root / name
-    temp = path.with_name(f"Sonos-{uuid.uuid4().hex}.lnk")
+    token = uuid.uuid4().hex
+    temp = path.with_name(f"SonosStreamFixed160-{token}.lnk")
+    stamp_temp = stamp.with_name(f"{stamp.name}.{token}.tmp")
+    backup_link = path.with_name(f"{path.name}.{token}.bak")
+    backup_stamp = stamp.with_name(f"{stamp.name}.{token}.bak")
+    had_link, had_stamp = path.exists(), stamp.exists()
+    link_replaced = stamp_replaced = False
+    keep_backups = False
     try:
         # The managed environment includes the Unicode ShellLink bindings.
         run_checked([folder / "env/Scripts/python.exe", "-B", "-c",
                         "from setup_windows import make_link, Path, sys; "
                         "make_link(Path.cwd(), Path(sys.argv[1]))", temp], folder)
-        stamp.write_text(hashlib.sha256(temp.read_bytes()).hexdigest())
+        stamp_temp.write_text(hashlib.sha256(temp.read_bytes()).hexdigest(), encoding="utf-8")
+        if had_link:
+            shutil.copy2(path, backup_link)
+        if had_stamp:
+            shutil.copy2(stamp, backup_stamp)
         temp.replace(path)
+        link_replaced = True
+        stamp_temp.replace(stamp)
+        stamp_replaced = True
+    except Exception as exc:
+        try:
+            if stamp_replaced:
+                if had_stamp:
+                    os.replace(backup_stamp, stamp)
+                else:
+                    stamp.unlink(missing_ok=True)
+            if link_replaced:
+                if had_link:
+                    os.replace(backup_link, path)
+                else:
+                    path.unlink(missing_ok=True)
+        except Exception as rollback:
+            keep_backups = True
+            raise RuntimeError(
+                f"Shortcut update and rollback failed; backups were retained near {path} and {stamp}."
+            ) from rollback
+        raise
     finally:
         temp.unlink(missing_ok=True)
+        stamp_temp.unlink(missing_ok=True)
+        if not keep_backups:
+            backup_link.unlink(missing_ok=True)
+            backup_stamp.unlink(missing_ok=True)
 
 
 def run_checked(command, folder):
@@ -148,18 +214,20 @@ def activate(root, name, previous):
 
 def finish(root, name, interactive, changed=True):
     folder = root / name
-    desktop = shell_folder(0x10) / "Sonos Stream.lnk"
-    print("Sonos Stream is ready. Find it in the Start menu or on your desktop.")
+    desktop = shell_folder(0x10) / "Sonos Stream Fixed 1.6.0.lnk"
+    print("Sonos Stream Fixed 1.6.0 is ready. Find it in the Start menu or on your desktop.")
+    print("Source folder:", SOURCE)
+    print("Application file:", folder / "sonos_stream.pyw")
     print("Desktop shortcut:", desktop)
     print("Installation:", root)
     if changed:
         print("Optional Chrome sync: open chrome://extensions and Load unpacked from:")
         print(root / "chrome-extension")
-        print("Updates: click Reload on Sonos Stream and refresh video tabs.")
+        print("Updates: click Reload on Sonos Stream Fixed 1.6.0 and refresh video tabs.")
     if interactive:
         while True:
             try:
-                choice = input("[1] Launch Sonos Stream  [2] Show desktop shortcut  [Enter] Exit: ").strip()
+                choice = input("[1] Launch Sonos Stream Fixed 1.6.0  [2] Show desktop shortcut  [Enter] Exit: ").strip()
             except EOFError:
                 return
             if not choice:
@@ -190,7 +258,7 @@ def install(root, action, interactive=False):
                 shutil.rmtree(folder)
         manifest.unlink()
         (root / "setup_windows.py").unlink(missing_ok=True)
-        print("Remove Sonos Stream from chrome://extensions. Settings remain in %APPDATA%\\SonosStream.")
+        print("Remove Sonos Stream Fixed 1.6.0 from chrome://extensions. Settings remain in %APPDATA%\\SonosStreamFixed160.")
         return
     if action in ("install", "repair"):
         if SOURCE == root:
@@ -235,11 +303,17 @@ def main():
     parser.add_argument("action", choices=("install", "repair", "rollback", "uninstall"), default="install", nargs="?")
     parser.add_argument("--interactive", action="store_true")
     args = parser.parse_args()
-    root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "SonosStream"
+    root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "SonosStreamFixed160"
     root.mkdir(parents=True, exist_ok=True)
     log = root / "setup.log"
     logging.basicConfig(filename=log, encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
+    print("Installing Sonos Stream Fixed 1.6.0")
+    print("Source folder:", SOURCE)
+    print("Destination:", root)
+    source_app = SOURCE / "sonos_stream.pyw"
+    if args.action in ("install", "repair") and 'APP_VERSION = "1.6.0"' not in source_app.read_text(encoding="utf-8"):
+        raise ValueError("Source version mismatch. Open install.bat from the SonosStream-1.6.0 folder.")
     print("Setup log:", log)
     logging.info("Starting %s", args.action)
     with (root / "setup.lock").open("a+b") as lock:

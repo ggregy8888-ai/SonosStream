@@ -1,4 +1,4 @@
-"""Measure Sonos Stream latency without changing the saved Chrome delay.
+"""Measure Sonos Stream Fixed 1.6.0 latency without changing the saved Chrome delay.
 
 The running desktop app injects probes into its stream and records the Windows microphone.
 Usage: py -3 measure_latency.py (also appends results to latency_result.txt)
@@ -73,10 +73,10 @@ def measure_via_app():
             state = read_json(base_url + "/api/state")
         except (URLError, OSError, ValueError):
             continue
-        if isinstance(state, dict) and state.get("app") == "SonosStream" and state.get("playing"):
+        if isinstance(state, dict) and state.get("app") == "SonosStreamFixed160" and state.get("playing"):
             break
     else:
-        raise RuntimeError("Start Sonos Stream playback before measuring.")
+        raise RuntimeError("Start Sonos Stream Fixed 1.6.0 playback before measuring.")
 
     print("Measuring through Sonos. Keep other audio paused...", flush=True)
     request = Request(

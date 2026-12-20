@@ -8,11 +8,12 @@ and returns ``float32``.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
 from scipy import signal
+from studio import DEFAULT, Tuning
 
 from analog_artifacts import (
     StreamingCassetteDropouts,
@@ -31,7 +32,7 @@ class AnalogPresetConfig:
     name: str
     label: str
     description: str
-    media_type: Literal["none", "vinyl", "cassette"]
+    media_type: Literal["none", "vinyl", "cassette", "reel"]
     # Input HPF
     hpf_hz: float = 20.0
     hpf_order: int = 4
@@ -200,6 +201,42 @@ PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
         dropout_wear=0.65,
     ),
 }
+
+def _profile(base, key, label, description, **updates):
+    PRESET_CONFIGS[key] = replace(PRESET_CONFIGS[base], name=key, label=label,
+                                  description=description, **updates)
+
+
+_profile("vinyl_new", "vinyl_audiophile", "Vinyl: Audiophile",
+         "Open top end, low surface noise and barely audible drift.",
+         hpf_hz=18, elliptical_hz=85, lpf_hz=19300, sat_drive=1.08, sat_bias=0.01,
+         wow_pct=0.035, noise_dbfs=-77, crackle_dbfs=-71, dust_per_sec=0.25, pops_per_sec=0.04)
+_profile("vinyl_classic", "vinyl_warm", "Vinyl: Warm",
+         "Rounded treble and soft saturation, with a quiet groove.",
+         hpf_hz=21, elliptical_hz=110, lpf_hz=16000, high_shelf_hz=5400, high_shelf_db=-2.3,
+         sat_drive=1.9, wow_pct=0.11, noise_dbfs=-66, crackle_dbfs=-59)
+_profile("vinyl_classic", "vinyl_vintage", "Vinyl: Vintage",
+         "Darker groove, audible dust and wandering pitch without a repeating scratch.",
+         hpf_hz=35, elliptical_hz=155, lpf_hz=12500, high_shelf_hz=6800, high_shelf_db=-2.1,
+         sat_bias=0.09, sat_drive=2.1, wow_pct=0.30, dust_per_sec=3.0, pops_per_sec=0.9,
+         noise_dbfs=-55, crackle_dbfs=-46)
+_profile("cassette_type2", "cassette_metal", "Cassette: Metal Type IV",
+         "Extended highs, tight bass and a very light hiss.",
+         hpf_hz=23, lpf_hz=18400, head_bump_db=0.9, sat_drive=1.17, pre_emph_db=1.1,
+         wow_pct=0.065, flutter_pct=0.02, azimuth_ms=0.025, noise_dbfs=-69)
+_profile("cassette_type2", "cassette_studio", "Cassette: Studio",
+         "Gentle compression and a steady transport with no dropouts.",
+         hpf_hz=24, head_bump_hz=60, head_bump_db=1.35, lpf_hz=16800, sat_drive=1.65,
+         wow_pct=0.045, flutter_pct=0.015, azimuth_ms=0.018, noise_dbfs=-66)
+_profile("cassette_type1", "cassette_walkman", "Cassette: Walkman",
+         "Portable tape sound with softer highs and uneven motion.",
+         hpf_hz=55, head_bump_hz=82, lpf_hz=11500, sat_drive=2.1, wow_pct=0.33,
+         flutter_pct=0.125, azimuth_ms=0.17, noise_dbfs=-51, dropout_wear=0.30)
+_profile("cassette_studio", "reel_to_reel", "Reel-to-Reel",
+         "Open reel transport, broad bass lift and smooth tape compression.",
+         media_type="reel", hpf_hz=19, hpf_order=2, head_bump_hz=48, head_bump_db=1.6,
+         head_bump_q=0.8, lpf_hz=19500, pre_emph_db=0, sat_drive=1.35,
+         wow_pct=0.027, flutter_pct=0.012, azimuth_ms=0.009, noise_dbfs=-72)
 
 PRESET_CHOICES: list[tuple[str, str]] = [
     (cfg.name, cfg.label) for cfg in PRESET_CONFIGS.values()
@@ -418,13 +455,15 @@ class StreamingSaturator:
         if cfg.media_type == "vinyl":
             sech2 = 1.0 / (np.cosh(cfg.sat_drive * cfg.sat_bias) ** 2)
             small_sig = max(cfg.sat_drive * sech2, 1e-6)
+        elif cfg.media_type == "reel":
+            small_sig = cfg.sat_drive / np.arctan(cfg.sat_drive)
         else:
             denom = float(np.tanh(cfg.sat_drive)) if abs(cfg.sat_drive) > 1e-6 else 1.0
             small_sig = max(0.80 * (cfg.sat_drive / denom) + 0.20, 1e-6)
         self.nominal_gain = float(min(1.0 / small_sig, _MAX_COMPENSATION_GAIN))
         self.gain = self.nominal_gain
 
-    def process(self, block: np.ndarray) -> np.ndarray:
+    def process(self, block: np.ndarray, match=1.0) -> np.ndarray:
         n = block.shape[0]
         if n == 0:
             return block.copy()
@@ -438,6 +477,9 @@ class StreamingSaturator:
                 hf_sat = self.os_hf.process(hf, lambda u: _waveshape_vinyl(u, 1.6, 0.08))
                 hf_sat, self.hf_dc_zi = signal.sosfilt(self.dc_sos, hf_sat, axis=0, zi=self.hf_dc_zi)
                 y = y + 0.35 * hf_sat
+        elif self.cfg.media_type == "reel":
+            drive = self.cfg.sat_drive
+            y = self.os_main.process(block, lambda u: np.arctan(drive * u) / np.arctan(drive))
         else:
             x_in = block
             if self.pre_sos is not None and self.pre_zi is not None:
@@ -452,8 +494,10 @@ class StreamingSaturator:
         else:
             target = self.nominal_gain
         alpha = 1.0 - float(np.exp(-float(n) / (0.050 * float(self.sample_rate))))
+        previous = self.gain
         self.gain += alpha * (target - self.gain)
-        return y * self.gain
+        matched = np.linspace(previous, self.gain, n)[:, None]
+        return y * (self.nominal_gain + match * (matched - self.nominal_gain))
 
 
 # ---------------------------------------------------------------- Block B: Wow / Flutter / Azimuth
@@ -494,7 +538,7 @@ class StreamingWowFlutter:
     def __init__(
         self,
         sample_rate: int,
-        media_type: Literal["vinyl", "cassette"],
+        media_type: Literal["vinyl", "cassette", "reel"],
         wow_pct: float,
         flutter_pct: float,
         azimuth_ms: float,
@@ -510,6 +554,8 @@ class StreamingWowFlutter:
         self.f_wow = 0.555 if media_type == "vinyl" else 1.25
         self.f_flutter = 7.2
         self.f_azimuth = 0.25
+        if media_type == "reel":
+            self.f_wow, self.f_flutter, self.f_azimuth = 0.76, 8.2, 0.14
 
         self.wow_phase = float(self.rng.uniform(0.0, 2.0 * np.pi))
         self.flutter_phase = float(self.rng.uniform(0.0, 2.0 * np.pi))
@@ -543,7 +589,7 @@ class StreamingWowFlutter:
             wow_mod = amp_wow * (0.70 * lfo_wow + 0.30 * drift_normed)
             delay_sec += wow_mod[:, None]
 
-        if self.media_type == "cassette" and self.flutter_pct > 0.0:
+        if self.media_type in ("cassette", "reel") and self.flutter_pct > 0.0:
             amp_fl = (self.flutter_pct / 100.0) / (2.0 * np.pi * self.f_flutter)
             lfo_fl = np.sin(2.0 * np.pi * self.f_flutter * t + self.flutter_phase)
             white_f = self.rng.standard_normal(n, dtype=np.float64)
@@ -552,7 +598,7 @@ class StreamingWowFlutter:
             fl_mod = amp_fl * (0.65 * lfo_fl + 0.35 * fl_normed)
             delay_sec += fl_mod[:, None]
 
-        if self.media_type == "cassette" and self.azimuth_ms > 0.0:
+        if self.media_type in ("cassette", "reel") and self.azimuth_ms > 0.0:
             az_half_sec = 0.5 * (self.azimuth_ms * 1e-3) * np.sin(
                 2.0 * np.pi * self.f_azimuth * t + self.azimuth_phase
             )
@@ -562,12 +608,13 @@ class StreamingWowFlutter:
         delay_samples = np.clip(delay_sec * float(self.sample_rate), 1.5, float(self.hist_len - 3))
         return delay_samples
 
-    def process(self, block: np.ndarray) -> np.ndarray:
+    def process(self, block: np.ndarray, motion=1.0) -> np.ndarray:
         n = block.shape[0]
         if n == 0:
             return block.copy()
         buf = np.vstack([self.hist, block])
         delay_samples = self._compute_delay_samples(n)
+        delay_samples = self.base_delay_samples + motion * (delay_samples - self.base_delay_samples)
         write_pos = self.hist_len + np.arange(n, dtype=np.float64)[:, None]
         read_pos = write_pos - delay_samples
         out = _catmull_rom_sample(buf, read_pos)
@@ -603,10 +650,16 @@ class _PresetChain:
         self.sample_rate = int(sample_rate)
         self.cfg = cfg
         self.rng = np.random.default_rng(int(seed))
+        self.controls = None
 
         if cfg.media_type == "none":
             return
 
+        self.gate = 0.0
+        self.warm_state = np.zeros((1, 2))
+        self.warm_coeff = np.exp(-2 * np.pi * 250 / self.sample_rate)
+        self.input_memory = np.zeros((_OVERSAMPLE_PAD // 2, 2))
+        self.sat_memory = self.input_memory.copy()
         self.hpf_sos = _design_butter_sos(cfg.hpf_order, cfg.hpf_hz, "highpass", self.sample_rate)
         self.hpf_zi = np.zeros((self.hpf_sos.shape[0], 2, 2), dtype=np.float64)
 
@@ -652,7 +705,27 @@ class _PresetChain:
             self.dropouts = StreamingCassetteDropouts(self.sample_rate, cfg.dropout_wear, self.rng, channels=2)
             self.noise_gen = StreamingTapeHiss(self.sample_rate, cfg.noise_dbfs, self.rng, channels=2)
 
-    def process(self, x: np.ndarray) -> np.ndarray:
+    def _knobs(self, tuning, n):
+        # A new chain starts at its saved values. Live changes ramp without
+        # rebuilding filters, reseeding noises or resetting tape position.
+        old = self.controls or tuning
+        self.controls = tuning
+
+        def knob(key, scale=100):
+            start, end = getattr(old, key) / scale, getattr(tuning, key) / scale
+            if start == end:
+                return end
+            return np.linspace(start, end, n)[:, None]
+        return knob
+
+    def _saturate(self, block, knob):
+        history = np.vstack((self.sat_memory, block))
+        self.sat_memory = history[len(block):].copy()
+        linear = history[:len(block)]
+        shaped = self.saturator.process(block, knob("match", 1))
+        return linear + knob("saturation") * (shaped - linear)
+
+    def process(self, x: np.ndarray, tuning: Tuning = DEFAULT) -> np.ndarray:
         if self.cfg.media_type == "none":
             return x.astype(np.float32, copy=True)
 
@@ -661,6 +734,23 @@ class _PresetChain:
         if n == 0:
             return y.astype(np.float32)
 
+        knob = self._knobs(tuning, n)
+        amount = knob("intensity")
+        # Align the dry branch with the oversampling filter. Both paths
+        # traverse the same transport delay, avoiding a 4 ms comb filter.
+        memory = np.vstack((self.input_memory, y))
+        self.input_memory = memory[n:].copy()
+        dry = memory[:n]
+        audible = np.max(np.abs(y)) > 1e-5
+        goal = 1.0 if audible or not tuning.mute else 0.0
+        if goal == self.gate:
+            gate = goal
+        else:
+            step = n / (self.sample_rate * (0.008 if goal else 0.060))
+            end = self.gate + np.clip(goal - self.gate, -step, step)
+            gate = np.linspace(self.gate, end, n)[:, None]
+            self.gate = end
+        noise = gate * knob("noise")
         y, self.hpf_zi = signal.sosfilt(self.hpf_sos, y, axis=0, zi=self.hpf_zi)
 
         if self.cfg.media_type == "vinyl":
@@ -669,23 +759,29 @@ class _PresetChain:
             side, self.ellip_zi = signal.sosfilt(self.ellip_sos, side, axis=0, zi=self.ellip_zi)
             s_flat = side[:, 0]
             y = np.column_stack((mid + s_flat, mid - s_flat))
-            y = y + self.crackle.next_block(n)
-            y = self.saturator.process(y)
-            y = y + self.noise_gen.next_block(n)
+            y = y + gate * knob("wear") * self.crackle.next_block(n)
+            y = self._saturate(y, knob)
+            y = y + noise * self.noise_gen.next_block(n)
             y, self.lpf_zi = signal.sosfilt(self.lpf_sos, y, axis=0, zi=self.lpf_zi)
             if self.shelf_sos is not None and self.shelf_zi is not None:
                 y, self.shelf_zi = signal.sosfilt(self.shelf_sos, y, axis=0, zi=self.shelf_zi)
-            y = self.wow_flutter.process(y)
         else:
             if self.bump_sos is not None and self.bump_zi is not None:
                 y, self.bump_zi = signal.sosfilt(self.bump_sos, y, axis=0, zi=self.bump_zi)
-            y = self.saturator.process(y)
-            y = self.dropouts.process(y)
+            y = self._saturate(y, knob)
+            y = y + knob("wear") * (self.dropouts.process(y) - y)
             y, self.lpf_zi = signal.sosfilt(self.lpf_sos, y, axis=0, zi=self.lpf_zi)
-            y = self.wow_flutter.process(y)
-            y = y + self.noise_gen.next_block(n)
 
-        return y.astype(np.float32)
+        a = self.warm_coeff
+        low, self.warm_state = signal.lfilter([1 - a], [1, -a], y, axis=0, zi=self.warm_state)
+        y += (10 ** knob("warmth", 20) - 1) * low
+        y = dry + amount * (y - dry)
+        y = self.wow_flutter.process(y, motion=amount * knob("motion"))
+        if self.cfg.media_type != "vinyl":
+            y += amount * noise * self.noise_gen.next_block(n)
+        mid = np.mean(y, axis=1, keepdims=True)
+        y = mid + knob("width") * (y - mid)
+        return (y * 10 ** knob("trim", 20)).astype(np.float32)
 
 
 class AnalogPresetStreamProcessor:
@@ -697,23 +793,32 @@ class AnalogPresetStreamProcessor:
         self.sample_rate = int(sample_rate)
         self.seed = int(seed)
         self.preset = preset
+        self.tuning = DEFAULT
         self._chain = _PresetChain(self.sample_rate, PRESET_CONFIGS[preset], self.seed)
         self._prev_chain: _PresetChain | None = None
+        self._pending_preset: str | None = None
         self._fade_pos = 0
         self._fade_len = max(1, int(round(0.010 * self.sample_rate)))  # 10 ms crossfade
 
-    def set_preset(self, preset: str) -> None:
-        if preset not in PRESET_CONFIGS:
-            raise ValueError(f"Unknown preset '{preset}'. Available: {list(PRESET_CONFIGS)}")
-        if preset == self.preset:
-            return
+    def _begin_fade(self, preset: str) -> None:
         self._prev_chain = self._chain
         self._chain = _PresetChain(self.sample_rate, PRESET_CONFIGS[preset], self.seed)
         self._fade_pos = 0
         self.preset = preset
 
+    def set_preset(self, preset: str) -> None:
+        if preset not in PRESET_CONFIGS:
+            raise ValueError(f"Unknown preset '{preset}'. Available: {list(PRESET_CONFIGS)}")
+        if self._prev_chain is not None:
+            # Keep both chains and their actual mixed output intact. Only the latest
+            # request is retained, and its fade starts after the current fade ends.
+            self._pending_preset = None if preset == self.preset else preset
+            return
+        if preset != self.preset:
+            self._begin_fade(preset)
+
     def process(self, audio: np.ndarray, preset: str | None = None) -> np.ndarray:
-        if preset is not None and preset != self.preset:
+        if preset is not None:
             self.set_preset(preset)
 
         x = np.asarray(audio, dtype=np.float32)
@@ -723,9 +828,9 @@ class AnalogPresetStreamProcessor:
         if self.preset == "none" and self._prev_chain is None:
             return x.copy()
 
-        y_new = self._chain.process(x)
+        y_new = self._chain.process(x, self.tuning)
         if self._prev_chain is not None:
-            y_old = self._prev_chain.process(x)
+            y_old = self._prev_chain.process(x, self._prev_chain.controls or DEFAULT)
             n = x.shape[0]
             rem = self._fade_len - self._fade_pos
             take = min(n, rem)
@@ -736,6 +841,10 @@ class AnalogPresetStreamProcessor:
             self._fade_pos += take
             if self._fade_pos >= self._fade_len:
                 self._prev_chain = None
+                pending = self._pending_preset
+                self._pending_preset = None
+                if pending is not None and pending != self.preset:
+                    self._begin_fade(pending)
             return out
         return y_new
 
@@ -761,6 +870,9 @@ def apply_analog_preset(
 
     x_st, was_1d = _ensure_stereo(arr)
     cfg = PRESET_CONFIGS[preset]
+    if cfg.media_type == "reel":
+        processed = _PresetChain(sample_rate, cfg, seed).process(x_st)
+        return processed[:, 0] if was_1d else processed
     rng = np.random.default_rng(int(seed))
     n = x_st.shape[0]
 

@@ -8,7 +8,7 @@ import numpy as np
 
 from measure_latency import detect, sweep
 
-VIDEO_API_PORTS = (8765, 8766, 8767, 8768)
+VIDEO_API_PORTS = (8785, 8786, 8787, 8788)
 # Non-overlapping chirps let the microphone distinguish late replies to earlier probes.
 PROBE_BANDS = ((500, 1050), (1350, 2200), (2550, 4000))
 PROBE_COUNT = len(PROBE_BANDS)
@@ -84,7 +84,7 @@ class LatencyCalibration:
                 self._status = dict(self._status, status="done")
 
     def mix(self, audio):
-        """Add a probe immediately before encoding, only while calibration is active."""
+        """Add a probe before sound processing, only while calibration is active."""
         with self._lock:
             if self._stop.is_set() or self._status["status"] != "running":
                 return audio

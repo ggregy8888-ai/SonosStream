@@ -1,39 +1,34 @@
-SONOS STREAM 1.5 | WINDOWS QUICK START
+SONOS STREAM FIXED 1.6.0 | WINDOWS QUICK START
 
-1. Extract the ZIP, close the app and run install.bat. If setup installs
-   Python first, run install.bat again. Press 1 to launch or 2 to find
-   the desktop shortcut. Sonos Stream is also in the Start menu.
-2. Keep the PC and Sonos on the same network. Select System audio, the
-   room and WAV, then press Play. FLAC and MP3 are also available.
-3. For optional video sync, open chrome://extensions in Developer mode.
-   Remove the old portable extension when migrating. Load unpacked from
-   %LOCALAPPDATA%\Programs\SonosStream\chrome-extension
-   Manual installs use the chrome-extension folder in the source tree.
-4. Once Sonos is receiving the stream, pause other audio, place the default
-   microphone near the speaker and select Measure delay on PC. Expect three tones.
-   Cancel on PC. Chrome shows status only. Adjust by 50 ms or use Undo measurement.
-   Settings are saved separately for each room and format.
-   Changing the delay keeps buffered frames. The picture may briefly hold
-   when you increase the delay or skip ahead when you decrease it.
-   Netflix and other DRM-protected video are unsupported for video sync.
-5. Press Stop to return to normal video. If needed, refresh the video tab.
+1. Close the older player. Run Start.bat in this folder for portable use.
+   It uses your existing Python 3.10+ and audio packages. Leave the console
+   open until you quit the app. No installation or update is performed.
+   For an optional separate managed install, run install.bat and choose 1.
+2. Select System audio, the correct Sonos room and WAV (video) or FLAC
+   (24-bit music). Select Pure Digital in Sound Studio for no limiter,
+   no vinyl/tape effects and no FLAC dither. Press Play.
+   Clean Protected is the default. MP3 always uses lossy compression.
+3. If FLAC stalls on silent passages, try WAV or select Clean Protected
+   and check FLAC silence protection under Advanced & diagnostics.
+4. For video, disable the older extension at chrome://extensions, turn on
+   Developer mode, choose Load unpacked and select chrome-extension here.
+   For the managed installation choose
+   %LOCALAPPDATA%\Programs\SonosStreamFixed160\chrome-extension
+   Confirm 1.6.0 and refresh your video tabs.
+5. With system audio playing to Sonos, pause other audio, put the Windows
+   microphone near the speaker and select Measure delay. Expect three
+   test tones over about 20 seconds. Fine sync offers 5 and 10 ms steps.
+6. Stop releases the selected stream. If you have started a different
+   source on Sonos, Stop and then Play explicitly to take control again.
 
-UPDATES AND RECOVERY
-This slider fix keeps version 1.5. Reload Chrome's extension even if you
-already see 1.5 after updating the files.
-Run install.bat from the new download with the app closed. Reload the
-extension in Chrome, check for version 1.5 and refresh open video tabs.
-Managed installs run from %LOCALAPPDATA%\Programs\SonosStream.
-After switching the shortcut and extension, you can move the download.
-Portable installs still depend on the source folder.
+7. Pick Vinyl: Warm, Cassette: Studio or Reel-to-Reel to try the controls.
+   Compare dry switches to Clean Protected. Return to mix restores the sound.
+   Save as stores your own profile. Double-click a slider for its default.
+8. The meter shows the signal sent to the encoder. Click to reset True Peak.
+   If OVER or CLIP appears, lower Output trim or the source level.
+9. Select your Move 2 to read battery level and general Trueplay status.
+   A dash means no reading. Use Auto Trueplay guide for the phone settings.
 
-Run setup again to refresh shortcuts without reinstalling a healthy,
-unchanged copy. Setup errors are logged in the installed folder (setup.log).
-install.bat repair     Rebuild from the extracted download.
-install.bat rollback   Restore the previous managed installation.
-install.bat uninstall  Remove the app after confirmation. Settings remain.
-Remove the unpacked extension separately in Chrome.
-
-See README.md for calibration, troubleshooting, manual setup and commands.
-See ANALOG_MODEL.md for the six vinyl and cassette profiles.
-https://github.com/ggregy8888-ai/SonosStream
+Settings and logs: %APPDATA%\SonosStreamFixed160
+Portable and managed 1.6.0 share this new profile. Older builds are separate.
+For recovery, testing and known limits, read README-FIXED.md.
