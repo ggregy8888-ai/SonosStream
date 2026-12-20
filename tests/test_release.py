@@ -48,6 +48,10 @@ def test_room_migration_preserves_ambiguous_names_and_separates_formats():
     assert stream_settings.profile(data, "b", "wav")["base_ms"] == 2500
     assert "Room" in data["video_calibrations_ms"]
     stream_settings.migrate(data, rooms[:1])
+    assert stream_settings.profile(data, "a", "wav")["base_ms"] == 2500
+    assert "Room" in data["video_calibrations_ms"]
+    data[stream_settings.UID_MAP_KEY] = {"Room": "a"}
+    stream_settings.migrate(data, rooms[:1])
     item = stream_settings.profile(data, "a", "wav")
     assert item["base_ms"] == 1240
     item["offset_ms"] += 50
@@ -94,11 +98,11 @@ def test_calibration_job_claim_and_cancel():
 def test_api_distinguishes_extension_from_diagnostics(monkeypatch):
     app = desktop()
     monkeypatch.setattr(app, "VIDEO_API_PORTS", (0,))
-    server = app.start_video_api(lambda: {"app": "SonosStream"})
+    server = app.start_video_api(lambda: {"app": "SonosStreamFixed160"})
     try:
         url = f"http://127.0.0.1:{server.server_port}/api/state"
         with urllib.request.urlopen(url, timeout=2) as reply:
-            assert json.load(reply)["app"] == "SonosStream"
+            assert json.load(reply)["app"] == "SonosStreamFixed160"
         assert server.last_api_hit == 0
         request = urllib.request.Request(url, headers={"X-Sonos-Video": "rendering", "X-Sonos-Size": "640x360"})
         with urllib.request.urlopen(request, timeout=2) as reply:
@@ -158,7 +162,7 @@ def test_shortcuts_and_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
     monkeypatch.setattr(setup_windows, "update_link", lambda root, name, path, stamp: calls.append(path))
     setup_windows.shortcut(tmp_path, "release")
-    assert calls == [tmp_path / str(code) / "Sonos Stream.lnk" for code in (16, 2)]
+    assert calls == [tmp_path / str(code) / "Sonos Stream Fixed 1.6.0.lnk" for code in (16, 2)]
     answers = iter(["2", "1"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     monkeypatch.setattr(setup_windows.subprocess, "Popen", lambda cmd, **kwargs: calls.append(cmd))

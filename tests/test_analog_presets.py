@@ -470,7 +470,7 @@ def test_video_api_is_separate_and_audio_survives_occupied_ports(monkeypatch):
     import threading
 
     mod = _load_sonos_stream_module()
-    state = {"app": "SonosStream", "playing": True}
+    state = {"app": "SonosStreamFixed160", "playing": True}
     occupied = mod.SonosHTTPServer(("127.0.0.1", 0), mod.VideoStateHandler)
     monkeypatch.setattr(mod, "VIDEO_API_PORTS", (occupied.server_port, 0))
 
@@ -780,7 +780,7 @@ def test_video_api_requires_an_explicit_calibration_post(monkeypatch):
     monkeypatch.setattr(mod, "VIDEO_API_PORTS", (0,))
     requests = []
     server = mod.start_video_api(
-        lambda: {"app": "SonosStream"}, lambda *, apply: requests.append(apply)
+        lambda: {"app": "SonosStreamFixed160"}, lambda *, apply: requests.append(apply)
     )
 
     def send(method, headers=None, path="/api/calibrate"):
