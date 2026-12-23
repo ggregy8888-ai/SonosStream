@@ -22,7 +22,7 @@ def render(preset, tuning, x, rate=48000):
 @pytest.mark.parametrize("rate", [44100, 48000])
 @pytest.mark.parametrize("key", [
     "vinyl_audiophile", "vinyl_warm", "vinyl_vintage", "cassette_metal",
-    "cassette_studio", "cassette_walkman", "reel_to_reel"
+    "cassette_studio", "cassette_walkman", "reel_to_reel", "lofi_focus"
 ])
 def test_new_profiles_and_silent_gate(rate, key):
     t = np.arange(6000) / rate
@@ -31,7 +31,7 @@ def test_new_profiles_and_silent_gate(rate, key):
         assert result.shape == x.shape and result.dtype == np.float32
         assert np.isfinite(result).all() and 0.05 < np.std(result) < 0.5
     silence = np.zeros_like(x)
-    assert np.any(render(key, Tuning(), silence, rate))
+    assert np.any(render(key, Tuning(mute=False), silence, rate))
     assert not np.any(render(key, Tuning(mute=True), silence, rate))
     assert not np.any(render(key, Tuning(noise=0, wear=0), silence, rate))
 
@@ -64,7 +64,7 @@ def test_saturation_motion_and_crackle_are_independent():
     for option in (dict(motion=120), dict(saturation=0), dict(match=False), dict(intensity=0)):
         alt = render("vinyl_old", replace(ref, **option), x)
         assert np.max(abs(vinyl - alt)) > 0.01
-    scratch = render("vinyl_old", replace(ref, wear=100), x*0)
+    scratch = render("vinyl_old", replace(ref, wear=100, mute=False), x*0)
     assert np.max(abs(scratch)) > 0.001
 
 

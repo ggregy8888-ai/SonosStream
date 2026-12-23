@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, replace
+import math
 from typing import Literal
 
 import numpy as np
@@ -64,6 +65,13 @@ class AnalogPresetConfig:
     crackle_dbfs: float = -120.0
     scratch: bool = False
     dropout_wear: float = 0.0
+    # Softening of hits above the music's own average level: 0 off, 1 flat
+    soften: float = 0.0
+    # Factory setting of "Mute noise and crackle in silence". Real media keep
+    # hissing between songs, so only non-emulation presets turn it on.
+    quiet_pauses: bool = False
+    # Constant level match against clean sound, applied to the processed branch
+    makeup_db: float = 0.0
 
 
 PRESET_CONFIGS: dict[str, AnalogPresetConfig] = {
@@ -237,6 +245,27 @@ _profile("cassette_studio", "reel_to_reel", "Reel-to-Reel",
          media_type="reel", hpf_hz=19, hpf_order=2, head_bump_hz=48, head_bump_db=1.6,
          head_bump_q=0.8, lpf_hz=19500, pre_emph_db=0, sat_drive=1.35,
          wow_pct=0.027, flutter_pct=0.012, azimuth_ms=0.009, noise_dbfs=-72)
+_profile("vinyl_classic", "lofi_focus", "Lo-Fi: Focus (muffled)",
+         "Background sound for work: muffled highs, softened drum hits and a quiet crackle.",
+         hpf_hz=60, hpf_order=2, elliptical_hz=150, lpf_hz=2000, lpf_order=3,
+         high_shelf_hz=0, high_shelf_db=0, sat_drive=1.6, sat_bias=0.05, wow_pct=0.24,
+         dust_per_sec=5, pops_per_sec=0, noise_dbfs=-66, crackle_dbfs=-64, soften=0.85, quiet_pauses=True)
+
+# Fixed gains that bring each preset to the K-weighted (BS.1770) loudness of clean
+# sound at default controls, averaged over music-like signals at -23 to -12 LUFS.
+# Walkman and Lo-Fi depend most on the material, so they use the middle of two
+# independent signal sets.
+# Every analog preset needs its own entry: _profile copies the base preset's value.
+# Measure again after changing anything that affects a preset's level.
+_MAKEUP_DB = {
+    "vinyl_new": 0.11, "vinyl_classic": 0.19, "vinyl_old": 0.45,
+    "cassette_type2": -0.22, "cassette_type1": -0.42, "cassette_lofi": 0.25,
+    "vinyl_audiophile": 0.07, "vinyl_warm": 0.23, "vinyl_vintage": 0.27,
+    "cassette_metal": -0.08, "cassette_studio": -0.13, "cassette_walkman": -0.48,
+    "reel_to_reel": -0.26, "lofi_focus": 6.9,
+}
+for _key, _db in _MAKEUP_DB.items():
+    PRESET_CONFIGS[_key] = replace(PRESET_CONFIGS[_key], makeup_db=_db)
 
 PRESET_CHOICES: list[tuple[str, str]] = [
     (cfg.name, cfg.label) for cfg in PRESET_CONFIGS.values()
@@ -244,6 +273,7 @@ PRESET_CHOICES: list[tuple[str, str]] = [
 
 _MAX_COMPENSATION_GAIN = 10.0 ** (6.0 / 20.0)  # +6.0 dB limit
 _OVERSAMPLE_PAD = 64  # exact boundary padding for scipy.signal.resample_poly 4x <-> 1x
+_GATE_HOLD_S = 0.5  # "Mute in silence" keeps noise through rests shorter than this
 
 
 # ---------------------------------------------------------------- SOS filter design helpers
@@ -643,6 +673,51 @@ def apply_wow_flutter(
 
 # ---------------------------------------------------------------- Stateful Stream Processor
 
+class StreamingHitSoftener:
+    """Hold drum hits closer to the music's own recent level.
+
+    The reference is a slow average of the programme, not a fixed threshold, so
+    the effect is the same at any source volume. It only ever turns down.
+    """
+
+    HOP = 64
+    FLOOR_DB = -55.0  # do not learn the reference from noise or silence
+    MAX_CUT_DB = 14.0
+    RELEASE_S = 0.060
+    BELOW_DB = 6.0  # start cutting this far below the reference
+
+    def __init__(self, sample_rate: int, amount: float):
+        self.amount = float(amount)
+        self.sample_rate = sample_rate
+        self.fast = 0.0
+        self.reference = 0.0
+        self.heard = 0.0  # seconds of audible programme so far
+        self.gain_db = 0.0
+
+    def process(self, y: np.ndarray) -> np.ndarray:
+        n = len(y)
+        edges = np.append(np.arange(0, n, self.HOP), n)
+        power = np.add.reduceat(np.mean(y * y, axis=1), edges[:-1]) / np.diff(edges)
+        gains = [self.gain_db]
+        for level, size in zip(power.tolist(), np.diff(edges).tolist()):
+            seconds = size / self.sample_rate
+            tau = 0.002 if level > self.fast else self.RELEASE_S
+            self.fast += (level - self.fast) * (1 - math.exp(-seconds / tau))
+            db = 10 * math.log10(self.fast + 1e-12)
+            if db > self.FLOOR_DB:
+                # A plain average at first, so the opening bars are not squashed.
+                self.heard += seconds
+                weight = max(seconds / self.heard, 1 - math.exp(-seconds / 2.5))
+                self.reference += (db - self.reference) * weight
+                over = max(0.0, db - self.reference + self.BELOW_DB)
+                self.gain_db = -min(self.MAX_CUT_DB, self.amount * over)
+            else:
+                self.gain_db *= math.exp(-seconds / 0.090)
+            gains.append(self.gain_db)
+        curve = np.interp(np.arange(1, n + 1), edges, gains)
+        return y * 10 ** (curve / 20)[:, None]
+
+
 class _PresetChain:
     """Stateful DSP chain for a single active preset."""
 
@@ -656,6 +731,10 @@ class _PresetChain:
             return
 
         self.gate = 0.0
+        # Samples since the input was last audible. A new chain counts as idle,
+        # so switching presets during silence stays silent.
+        self.idle = float("inf")
+        self.makeup = 10.0 ** (cfg.makeup_db / 20.0)
         self.warm_state = np.zeros((1, 2))
         self.warm_coeff = np.exp(-2 * np.pi * 250 / self.sample_rate)
         self.input_memory = np.zeros((_OVERSAMPLE_PAD // 2, 2))
@@ -674,6 +753,7 @@ class _PresetChain:
         self.shelf_zi = np.zeros((self.shelf_sos.shape[0], 2, 2), dtype=np.float64) if self.shelf_sos is not None else None
 
         self.saturator = StreamingSaturator(self.sample_rate, cfg, channels=2)
+        self.softener = StreamingHitSoftener(self.sample_rate, cfg.soften) if cfg.soften else None
         self.wow_flutter = StreamingWowFlutter(
             self.sample_rate,
             cfg.media_type,
@@ -741,8 +821,10 @@ class _PresetChain:
         memory = np.vstack((self.input_memory, y))
         self.input_memory = memory[n:].copy()
         dry = memory[:n]
-        audible = np.max(np.abs(y)) > 1e-5
-        goal = 1.0 if audible or not tuning.mute else 0.0
+        self.idle = 0 if np.max(np.abs(y)) > 1e-5 else self.idle + n
+        # Opening is immediate. The hold stops the noise bed from dropping out
+        # and returning between notes.
+        goal = 1.0 if not tuning.mute or self.idle <= _GATE_HOLD_S * self.sample_rate else 0.0
         if goal == self.gate:
             gate = goal
         else:
@@ -772,13 +854,17 @@ class _PresetChain:
             y = y + knob("wear") * (self.dropouts.process(y) - y)
             y, self.lpf_zi = signal.sosfilt(self.lpf_sos, y, axis=0, zi=self.lpf_zi)
 
+        if self.softener is not None:
+            y = self.softener.process(y)
+
         a = self.warm_coeff
         low, self.warm_state = signal.lfilter([1 - a], [1, -a], y, axis=0, zi=self.warm_state)
         y += (10 ** knob("warmth", 20) - 1) * low
-        y = dry + amount * (y - dry)
+        # Level match only the processed branch, so 0% mix stays the dry signal.
+        y = dry + amount * (self.makeup * y - dry)
         y = self.wow_flutter.process(y, motion=amount * knob("motion"))
         if self.cfg.media_type != "vinyl":
-            y += amount * noise * self.noise_gen.next_block(n)
+            y += amount * noise * self.makeup * self.noise_gen.next_block(n)
         mid = np.mean(y, axis=1, keepdims=True)
         y = mid + knob("width") * (y - mid)
         return (y * 10 ** knob("trim", 20)).astype(np.float32)
@@ -870,7 +956,7 @@ def apply_analog_preset(
 
     x_st, was_1d = _ensure_stereo(arr)
     cfg = PRESET_CONFIGS[preset]
-    if cfg.media_type == "reel":
+    if cfg.media_type == "reel" or cfg.soften:
         processed = _PresetChain(sample_rate, cfg, seed).process(x_st)
         return processed[:, 0] if was_1d else processed
     rng = np.random.default_rng(int(seed))
@@ -965,7 +1051,7 @@ def apply_analog_preset(
         # Tape hiss (1-12 kHz bandpassed pink noise)
         y = y + generate_tape_hiss(n, sample_rate, cfg.noise_dbfs, rng=rng, channels=2)
 
-    out = y.astype(np.float32)
+    out = (y * 10.0 ** (cfg.makeup_db / 20.0)).astype(np.float32)
     return out[:, 0] if was_1d else out
 
 

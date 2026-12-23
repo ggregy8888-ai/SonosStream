@@ -162,7 +162,7 @@ def test_shortcuts_and_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
     monkeypatch.setattr(setup_windows, "update_link", lambda root, name, path, stamp: calls.append(path))
     setup_windows.shortcut(tmp_path, "release")
-    assert calls == [tmp_path / str(code) / "Sonos Stream Fixed 1.6.0.lnk" for code in (16, 2)]
+    assert calls == [tmp_path / str(code) / "Sonos Stream Fixed 1.6.1.lnk" for code in (16, 2)]
     answers = iter(["2", "1"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     monkeypatch.setattr(setup_windows.subprocess, "Popen", lambda cmd, **kwargs: calls.append(cmd))
@@ -199,3 +199,17 @@ def test_http_backlog_preserves_short_stalls_and_limits_stale_audio(fmt, age):
         stopping.set()
         server.shutdown()
         server.server_close()
+
+
+def test_update_renames_only_its_own_160_shortcut(tmp_path):
+    old, new, stamp = tmp_path / "old.lnk", tmp_path / "new.lnk", tmp_path / "link.sha256"
+    old.write_bytes(b"made by 1.6.0")
+    stamp.write_text(setup_windows.hashlib.sha256(b"made by 1.6.0").hexdigest(), encoding="utf-8")
+    setup_windows.adopt_old_link(old, new, stamp)
+    assert not old.exists() and new.read_bytes() == b"made by 1.6.0"
+    setup_windows.verify_link_owner(new, stamp)
+    new.unlink()
+    old.write_bytes(b"changed by the user")
+    with pytest.raises(RuntimeError, match="mismatch"):
+        setup_windows.adopt_old_link(old, new, stamp)
+    assert old.read_bytes() == b"changed by the user" and not new.exists()

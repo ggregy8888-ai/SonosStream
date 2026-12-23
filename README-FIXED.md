@@ -1,4 +1,4 @@
-# Sonos Stream Fixed 1.6.0
+# Sonos Stream Fixed 1.6.1
 
 This copy can be tested without replacing Sonos Stream Fixed 1.5.2. Start with
 [README.txt](README.txt) for playback or [README.md](README.md) for setup.
@@ -8,15 +8,16 @@ This copy can be tested without replacing Sonos Stream Fixed 1.5.2. Start with
 - Start.bat launches the portable copy. A direct launch with Python is also
   supported: `python -B sonos_stream.pyw --format flac --preset pure`.
 - Optional managed setup uses `%LOCALAPPDATA%\Programs\SonosStreamFixed160`
-  and creates `Sonos Stream Fixed 1.6.0.lnk`. Both shortcut locations are
+  and creates `Sonos Stream Fixed 1.6.1.lnk`. The folder is shared with 1.6.0:
+  setup updates it in place and renames its own 1.6.0 shortcuts. Both shortcut locations are
   checked for an ownership stamp before updates or removal.
 - Settings and rotating logs live in `%APPDATA%\SonosStreamFixed160`.
-  No earlier settings are imported. Select your room and calibrate again.
+  Settings from 1.6.0 are kept. Nothing is imported from 1.5.x or earlier.
 - The extension and CLI use the ID `SonosStreamFixed160` on loopback ports
   8785-8788. Load the new extension and refresh video tabs. Do not have two
   extensions overlaying the same video or two players controlling one room.
 - Use `install.bat repair`, `install.bat rollback` or `install.bat uninstall`
-  only for a managed 1.6.0 installation. Rollback requires a previous release
+  only for a managed 1.6.1 installation. Rollback requires a previous release
   under this same root. To return to 1.5.2, close this copy and launch the
   old one. Switch back to its extension and refresh affected tabs.
 
@@ -46,7 +47,13 @@ FLAC silence protection enabled.
 See the [listening guide](README.md#analog-presets) for live controls, saved
 profiles, meters and speaker status. Presets and unsaved active settings are
 local to the new profile. Compare dry temporarily selects Clean Protected.
-The stereo meter reads the processed signal before encoding. The analog
+Analog presets carry a
+fixed gain that matches their average loudness to clean sound at default
+controls. It is not automatic volume control, so a single track can
+still differ by about 1 dB or more. Vinyl, tape and reel noise
+continues during pauses until you press Stop. Turn on "Mute noise and crackle
+in silence" to fade it out after half a second of digital silence; Lo-Fi: Focus
+does so by default. The stereo meter reads the processed signal before encoding. The analog
 peak protector rounds peaks above about -1 dBFS towards a -0.3 dBFS sample
 ceiling. Intersample peaks can still exceed 0 dBTP.
 
@@ -56,6 +63,9 @@ Auto Trueplay and microphone settings stay under Sonos control.
 
 ## Stability changes and operating limits
 
+- Windows capture has a 200 ms safety buffer, so a brief stall of the PC no
+  longer loses audio. It adds no steady delay. Silence is inserted only once a
+  block is 100 ms late, and never while real audio is waiting to be read.
 - Small sustained capture-clock errors in processed modes use a windowed
   sinc interpolator with at most one frame of correction per normal block.
   Emergency skips join the first unsent samples to the new block. The input

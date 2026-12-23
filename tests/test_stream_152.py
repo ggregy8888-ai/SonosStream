@@ -1,4 +1,4 @@
-"""Audio and lifecycle checks for the isolated 1.6.0 build."""
+"""Audio and lifecycle checks for the isolated 1.6.1 build."""
 import http.client
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -390,7 +390,7 @@ def test_install_keeps_changed_shortcut_and_other_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
     for code in (16, 2):
         (tmp_path / str(code)).mkdir()
-    link = tmp_path / "2" / "Sonos Stream Fixed 1.6.0.lnk"
+    link = tmp_path / "2" / "Sonos Stream Fixed 1.6.1.lnk"
     link.write_bytes(b"edited")
     (tmp_path / "start-menu.sha256").write_text("0" * 64)
     monkeypatch.setattr(setup_windows, "run_checked", lambda *a: pytest.fail("unexpected shortcut write"))
@@ -419,3 +419,109 @@ def test_calibration_includes_live_dsp_delay(app, preset):
         assert delay < 0.0001
     else:
         assert 0.003 < delay < 0.006
+
+
+def stalled_session(app, stall_s, minutes=0.25, rate=48000):
+    """Loud capture in virtual time; delivery freezes once, then the backlog arrives in a burst."""
+    block = np.full((app.BLOCK_FRAMES, 2), 0.3, np.float32)
+    stop, bus = threading.Event(), app.Broadcaster()
+    now, index, written = [0.0], [0], []
+
+    def due(i):
+        at = (i + 1) * app.BLOCK_FRAMES / rate
+        return 5.0 + stall_s if 5.0 <= at < 5.0 + stall_s else at
+
+    def get(timeout):
+        if now[0] > minutes * 60:
+            stop.set()
+            raise queue.Empty
+        if due(index[0]) > now[0] + timeout:
+            now[0] += max(timeout, 1e-4)
+            raise queue.Empty
+        now[0] = max(now[0], due(index[0]))
+        index[0] += 1
+        return block
+
+    class Output:
+        def __init__(self, broadcaster, rate):
+            pass
+
+        def write(self, x):
+            written.append(x.copy())
+
+        def close(self):
+            pass
+
+    app.OUTPUTS["wav"] = Output
+    app.time = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0])
+    app._encode_loop(SimpleNamespace(get=get), bus, stop, {"preset": "pure"}, {"rate": rate}, "wav")
+    return bus.stats, np.concatenate(written), now[0]
+
+
+@pytest.mark.parametrize("stall_s", [0.015, 0.040, 0.090])
+def test_short_stall_neither_inserts_silence_nor_drops_music(app, stall_s):
+    stats, audio, _ = stalled_session(app, stall_s)
+    assert stats["sil_blocks"] == 0 and stats["drift_drops"] == 0
+    assert np.all(audio == np.float32(0.3))
+
+
+def test_stall_within_capture_buffer_keeps_all_captured_music(app):
+    stats, _, _ = stalled_session(app, 0.180)
+    assert stats["sil_blocks"] > 0
+    assert stats["drift_drops"] == 0
+
+
+def test_long_stall_is_filled_and_latency_stays_bounded(app):
+    stats, audio, elapsed = stalled_session(app, 1.0)
+    assert stats["sil_blocks"] > 0
+    assert abs(len(audio) / 48000 - elapsed) < 0.150
+
+
+def test_capture_buffer_outlasts_a_stall_while_reads_stay_short(app, monkeypatch):
+    opened, reads, stop, pcm = {}, [], threading.Event(), queue.Queue()
+
+    class Recorder:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def record(self, numframes):
+            reads.append(numframes)
+            stop.set()
+            return np.zeros((numframes, 2), np.float32)
+
+    def recorder(**options):
+        opened.update(options)
+        return Recorder()
+
+    mic = SimpleNamespace(isloopback=True, channels=2, recorder=recorder)
+    monkeypatch.setitem(sys.modules, "soundcard", SimpleNamespace(get_microphone=lambda *a, **k: mic))
+    monkeypatch.setattr(app, "device_rate", lambda mic: 48000)
+    app.capture_soundcard("id", pcm, stop, {})
+    assert opened["blocksize"] == 9600 and reads == [app.BLOCK_FRAMES]
+
+
+@pytest.mark.parametrize("waiting", [0, 480])
+def test_invented_silence_yields_to_waiting_audio(app, waiting):
+    class Recorder:
+        _idle_start_time = 123
+        reads = 0
+
+        def _capture_available_frames(self):
+            return waiting
+
+        def _record_chunk(self):
+            self.reads += 1
+            if self.reads == 1:
+                return np.zeros(4800, np.float32)
+            self._idle_start_time = None
+            return np.full(960, 0.3, np.float32)
+
+    recorder = Recorder()
+    app.reject_false_idle(recorder)
+    chunk = recorder._record_chunk()
+    # Genuine idle time must still produce silence to keep the stream alive.
+    assert (len(chunk), float(chunk.max())) == ((960, pytest.approx(0.3)) if waiting else (4800, 0.0))
+    app.reject_false_idle(SimpleNamespace())

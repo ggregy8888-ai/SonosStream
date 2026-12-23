@@ -4,8 +4,8 @@ const dir=new URL("../chrome-extension/", import.meta.url);
 const [bg,content,popup]=await Promise.all(["background.js","content.js","popup.js"].map(p=>fs.readFile(new URL(p,dir),"utf8")));
 const elements={}, handlers={}, nodes=new Set();
 let send, tick, frame, draw, now=0, fetches=0, stop=false, closeCount=0;
-const st={app:"SonosStreamFixed160",version:"1.6.0",room:"Living",format:"wav",session:"a",generation:1,can_calibrate:true,loopback:true,playing:true,video_delay_enabled:true,video_delay_ms:1290,base_ms:1240,offset_ms:50,calibration:{status:"done"}};
-const runtime={getManifest:()=>({version:"1.6.0"}),getURL:p=>"ext/"+p,onMessage:{addListener:fn=>send=fn}};
+const st={app:"SonosStreamFixed160",version:"1.6.1",room:"Living",format:"wav",session:"a",generation:1,can_calibrate:true,loopback:true,playing:true,video_delay_enabled:true,video_delay_ms:1290,base_ms:1240,offset_ms:50,calibration:{status:"done"}};
+const runtime={getManifest:()=>({version:"1.6.1"}),getURL:p=>"ext/"+p,onMessage:{addListener:fn=>send=fn}};
 const msg=(m,sender)=>new Promise(resolve=>send(m,sender,resolve));
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 vm.runInNewContext(bg,{chrome:{runtime},AbortSignal,fetch:async(url,opts)=>{fetches++; if(stop)throw Error();return {ok:true,json:async()=>({...st})}}});
@@ -24,7 +24,7 @@ vm.runInNewContext(popup, {
   setTimeout(fn) { refresh = fn; }
 });
 await flush();
-assert.equal(elements.version.textContent, "v1.6.0");
+assert.equal(elements.version.textContent, "v1.6.1");
 assert.equal(elements.status.textContent, "Connected");
 assert.equal(elements.room.textContent, "Living");
 assert.equal(elements.format.textContent, "WAV");
@@ -65,7 +65,7 @@ assert.equal(elements.room.textContent, "—");
 console.log("Read-only popup, overlay, seek, zero delay and disconnect passed.");
 }
 
-// Focused low-FPS/VFR and overlay-freshness regressions for Fixed 1.6.0.
+// Focused low-FPS/VFR and overlay-freshness regressions for Fixed 1.6.1.
 {
   const fs = await import("node:fs/promises");
   const vm = await import("node:vm");

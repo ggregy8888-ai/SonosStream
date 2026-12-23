@@ -1,5 +1,5 @@
 """
-Sonos Stream Fixed 1.6.0 — streams Windows laptop audio to Sonos speakers over Wi-Fi.
+Sonos Stream Fixed 1.6.1 — streams Windows laptop audio to Sonos speakers over Wi-Fi.
 
 How it works:
   1. Captures audio from the chosen source (system loopback or microphone/input).
@@ -7,7 +7,7 @@ How it works:
   3. Encodes the stream as 16-bit WAV (default, lowest latency), 24-bit FLAC, or MP3 320 kbps.
   4. Serves the stream over the local network and instructs the Sonos speaker to play it.
 
-Launch: double-click the "Sonos Stream Fixed 1.6.0" Desktop shortcut (created by install.bat).
+Launch: double-click the "Sonos Stream Fixed 1.6.1" Desktop shortcut (created by install.bat).
 """
 
 import argparse
@@ -38,14 +38,21 @@ from stream_clock import ClockCorrection, bridge_gap
 from analog_presets import PRESET_CHOICES, PRESET_CONFIGS, AnalogPresetStreamProcessor
 from latency_calibration import LatencyCalibration, VIDEO_API_PORTS
 
-APP_NAME = "Sonos Stream Fixed 1.6.0"
-APP_VERSION = "1.6.0"
+APP_NAME = "Sonos Stream Fixed 1.6.1"
+APP_VERSION = "1.6.1"
 SAMPLE_RATE = 44100
 CHANNELS = 2
 BLOCK_FRAMES = 1024            # ~21-23 ms per capture block
 BITRATE_KBPS = 320
 SEND_BUFFER_BYTES = 8 * 1024   # small Windows socket buffer so lag cannot hide inside it
-SILENCE_TIMEOUT = 0.025        # 25 ms instead of 250 ms prevents buffer jumps on pauses
+SILENCE_TIMEOUT = 0.025        # longest single wait for a capture block
+# WASAPI drops audio once this fills, so it must outlast a brief stall of the
+# process. It is only capacity: packets are still read as soon as they arrive.
+CAPTURE_BUFFER_S = 0.200
+# A late block is usually still on its way. Insert silence only after this lag,
+# otherwise the gap is heard AND the real block has to be discarded later.
+# Together with the buffer above this keeps the lead under the 120 ms limiter.
+SILENCE_GRACE_S = 0.100
 
 # Send immediately. Allow short network stalls to clear before discarding
 # stale audio, regardless of the encoder or its packet size.
@@ -623,6 +630,28 @@ def device_rate(mic):
         return None
 
 
+def reject_false_idle(rec):
+    """Stop SoundCard from inventing silence while real packets are waiting.
+
+    After a stall of 40 ms or more it returns zeros for the elapsed time without
+    looking at the device again. The real audio then follows as surplus and has
+    to be discarded. These are private attributes, so do nothing without them.
+    """
+    read = getattr(rec, "_record_chunk", None)
+    available = getattr(rec, "_capture_available_frames", None)
+    if read is None or available is None or not hasattr(rec, "_idle_start_time"):
+        return
+
+    def record_chunk():
+        chunk = read()
+        # A real packet clears the idle timer; synthesized zeros leave it running.
+        if rec._idle_start_time is not None and available():
+            return read()
+        return chunk
+
+    rec._record_chunk = record_chunk
+
+
 def capture_soundcard(source_id, pcm_q, stop, fmt=None):
     """Push float32 blocks of shape (frames, 2) at the device's native sample rate."""
     import soundcard as sc
@@ -657,7 +686,9 @@ def capture_soundcard(source_id, pcm_q, stop, fmt=None):
         if fmt is not None:
             fmt.update(rate=rate, loopback=mic.isloopback)
         ch = 2 if mic.channels >= 2 else 1
-        with mic.recorder(samplerate=rate, channels=ch, blocksize=BLOCK_FRAMES) as rec:
+        with mic.recorder(samplerate=rate, channels=ch,
+                          blocksize=round(rate * CAPTURE_BUFFER_S)) as rec:
+            reject_false_idle(rec)
             while not stop.is_set():
                 previous_gaps = gaps
                 data = rec.record(numframes=BLOCK_FRAMES)
@@ -957,6 +988,7 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
     out = OUTPUTS[active_fmt](broadcaster, rate)
     try:
         silence_chunk = np.zeros((BLOCK_FRAMES, CHANNELS), dtype=np.float32)
+        grace_frames = round(rate * SILENCE_GRACE_S)
 
         initial_preset = (preset_state or {}).get("preset", "none")
         seed = int((preset_state or {}).get("seed", 42))
@@ -1042,16 +1074,16 @@ def _encode_loop(pcm_q, broadcaster, stop, preset_state=None, fmt=None, out_fmt=
                 from_capture = True
             else:
                 try:
-                    # On a capture gap, wait only until the next block is due.
+                    # On a capture gap, wait until the lag can no longer be a late block.
                     elapsed = time.monotonic() - clock_t0
-                    until_due = (emitted_frames + BLOCK_FRAMES) / rate - elapsed
+                    until_due = (emitted_frames + grace_frames) / rate - elapsed
                     block = pcm_q.get(timeout=min(SILENCE_TIMEOUT, max(0.0, until_due)))
                     from_capture = True
                 except queue.Empty:
                     from_capture = False
                     now = time.monotonic()
                     deficit = int((now - clock_t0) * rate) - emitted_frames
-                    if deficit < BLOCK_FRAMES // 2:
+                    if deficit < grace_frames:
                         continue
                     # Avoid a large catch-up burst after Windows resumes from sleep.
                     max_deficit = rate // 4

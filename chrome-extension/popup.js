@@ -4,7 +4,7 @@ $("version").textContent = "v" + chrome.runtime.getManifest().version;
 function render(state) {
   $("status").className = state ? "online" : "";
   $("status").textContent = !state ? "Disconnected" :
-    !state.version ? "Update desktop app to 1.6.0" : "Connected";
+    !state.version ? "Update desktop app to 1.6.1" : "Connected";
   $("room").textContent = state?.room || "—";
   $("format").textContent = state?.format?.toUpperCase() || "—";
 

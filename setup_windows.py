@@ -41,12 +41,20 @@ def make_link(folder, path):
 def shortcut(root, name):
     pairs = []
     for csidl, filename in ((0x10, "shortcut.sha256"), (0x02, "start-menu.sha256")):
-        path = shell_folder(csidl) / "Sonos Stream Fixed 1.6.0.lnk"
+        path = shell_folder(csidl) / "Sonos Stream Fixed 1.6.1.lnk"
         stamp = root / filename
+        adopt_old_link(path.with_name("Sonos Stream Fixed 1.6.0.lnk"), path, stamp)
         verify_link_owner(path, stamp)
         pairs.append((path, stamp))
     for path, stamp in pairs:
         update_link(root, name, path, stamp)
+
+
+def adopt_old_link(old, path, stamp):
+    """Rename the shortcut this installation made for 1.6.0 instead of leaving it behind."""
+    if old.is_file() and not path.exists() and stamp.is_file():
+        verify_link_owner(old, stamp)
+        old.rename(path)
 
 
 def verify_link_owner(path, stamp):
@@ -214,8 +222,8 @@ def activate(root, name, previous):
 
 def finish(root, name, interactive, changed=True):
     folder = root / name
-    desktop = shell_folder(0x10) / "Sonos Stream Fixed 1.6.0.lnk"
-    print("Sonos Stream Fixed 1.6.0 is ready. Find it in the Start menu or on your desktop.")
+    desktop = shell_folder(0x10) / "Sonos Stream Fixed 1.6.1.lnk"
+    print("Sonos Stream Fixed 1.6.1 is ready. Find it in the Start menu or on your desktop.")
     print("Source folder:", SOURCE)
     print("Application file:", folder / "sonos_stream.pyw")
     print("Desktop shortcut:", desktop)
@@ -223,11 +231,11 @@ def finish(root, name, interactive, changed=True):
     if changed:
         print("Optional Chrome sync: open chrome://extensions and Load unpacked from:")
         print(root / "chrome-extension")
-        print("Updates: click Reload on Sonos Stream Fixed 1.6.0 and refresh video tabs.")
+        print("Updates: click Reload on Sonos Stream Fixed 1.6.1 and refresh video tabs.")
     if interactive:
         while True:
             try:
-                choice = input("[1] Launch Sonos Stream Fixed 1.6.0  [2] Show desktop shortcut  [Enter] Exit: ").strip()
+                choice = input("[1] Launch Sonos Stream Fixed 1.6.1  [2] Show desktop shortcut  [Enter] Exit: ").strip()
             except EOFError:
                 return
             if not choice:
@@ -258,7 +266,7 @@ def install(root, action, interactive=False):
                 shutil.rmtree(folder)
         manifest.unlink()
         (root / "setup_windows.py").unlink(missing_ok=True)
-        print("Remove Sonos Stream Fixed 1.6.0 from chrome://extensions. Settings remain in %APPDATA%\\SonosStreamFixed160.")
+        print("Remove Sonos Stream Fixed 1.6.1 from chrome://extensions. Settings remain in %APPDATA%\\SonosStreamFixed160.")
         return
     if action in ("install", "repair"):
         if SOURCE == root:
@@ -308,12 +316,12 @@ def main():
     log = root / "setup.log"
     logging.basicConfig(filename=log, encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
-    print("Installing Sonos Stream Fixed 1.6.0")
+    print("Installing Sonos Stream Fixed 1.6.1")
     print("Source folder:", SOURCE)
     print("Destination:", root)
     source_app = SOURCE / "sonos_stream.pyw"
-    if args.action in ("install", "repair") and 'APP_VERSION = "1.6.0"' not in source_app.read_text(encoding="utf-8"):
-        raise ValueError("Source version mismatch. Open install.bat from the SonosStream-1.6.0 folder.")
+    if args.action in ("install", "repair") and 'APP_VERSION = "1.6.1"' not in source_app.read_text(encoding="utf-8"):
+        raise ValueError("Source version mismatch. Open install.bat from the SonosStream-1.6.1 folder.")
     print("Setup log:", log)
     logging.info("Starting %s", args.action)
     with (root / "setup.lock").open("a+b") as lock:

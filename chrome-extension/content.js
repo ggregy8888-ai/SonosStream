@@ -1,5 +1,5 @@
 // Delays the video picture on web pages so lip-sync matches Sonos Wi-Fi audio.
-// Audio stays untouched (routed by Windows and streamed by Sonos Stream Fixed 1.6.0).
+// Audio stays untouched (routed by Windows and streamed by Sonos Stream Fixed 1.6.1).
 // A transparent overlay canvas displays video frames captured N ms earlier.
 (() => {
   if (window.__sonosStreamDelay) return;
@@ -268,7 +268,7 @@
 
   function showBadge() {
     if (!badge) return;
-    badge.textContent = `Sonos Stream Fixed 1.6.0: video −${(delayMs / 1000).toFixed(2)} s`;
+    badge.textContent = `Sonos Stream Fixed 1.6.1: video −${(delayMs / 1000).toFixed(2)} s`;
     badge.style.opacity = "1";
     clearTimeout(badgeTimer);
     badgeTimer = setTimeout(() => badge && (badge.style.opacity = "0"), 2000);
@@ -399,7 +399,7 @@
     discardFrames(idx + 1);
   }
 
-  // ---------- sync with the Sonos Stream Fixed 1.6.0 desktop app
+  // ---------- sync with the Sonos Stream Fixed 1.6.1 desktop app
   async function poll() {
     const ticket = ++sequence;
     const candidate = pickVideo();

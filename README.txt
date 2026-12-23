@@ -1,4 +1,4 @@
-SONOS STREAM FIXED 1.6.0 | WINDOWS QUICK START
+SONOS STREAM FIXED 1.6.1 | WINDOWS QUICK START
 
 1. Close the older player. Run Start.bat in this folder for portable use.
    It uses your existing Python 3.10+ and audio packages. Leave the console
@@ -14,7 +14,7 @@ SONOS STREAM FIXED 1.6.0 | WINDOWS QUICK START
    Developer mode, choose Load unpacked and select chrome-extension here.
    For the managed installation choose
    %LOCALAPPDATA%\Programs\SonosStreamFixed160\chrome-extension
-   Confirm 1.6.0 and refresh your video tabs.
+   Confirm 1.6.1 and refresh your video tabs.
 5. With system audio playing to Sonos, pause other audio, put the Windows
    microphone near the speaker and select Measure delay. Expect three
    test tones over about 20 seconds. Fine sync offers 5 and 10 ms steps.
@@ -30,5 +30,5 @@ SONOS STREAM FIXED 1.6.0 | WINDOWS QUICK START
    A dash means no reading. Use Auto Trueplay guide for the phone settings.
 
 Settings and logs: %APPDATA%\SonosStreamFixed160
-Portable and managed 1.6.0 share this new profile. Older builds are separate.
+Portable and managed 1.6.1 share this new profile. Older builds are separate.
 For recovery, testing and known limits, read README-FIXED.md.

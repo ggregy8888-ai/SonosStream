@@ -15,6 +15,7 @@ The original six profiles are detailed below. Seven more profiles use the follow
 | Cassette Studio | 24 | 16800 | 0.045 | -66 |
 | Cassette Walkman | 55 | 11500 | 0.33 | -51 |
 | Reel-to-Reel | 19 | 19500 | 0.027 | -72 |
+| Lo-Fi: Focus | 60 | 2000 | 0.24 | -66 |
 
 Reel-to-Reel uses an arctangent saturation curve, no treble pre-emphasis and a broad 1.6 dB lift at 48 Hz. The live controls interpolate changes across a block. Saturation blends the shaped signal with a delayed linear path. The effect mix aligns the dry signal to the oversampling filter and uses a shared transport delay. Motion scales with the mix. Width and output gain follow that mix.
 
@@ -84,6 +85,18 @@ For vinyl the signal order is input high-pass, Mid/Side EQ, crackle mix, saturat
 - **Intermittent tape contact.** The physical Wallace spacing law gives an amplitude loss of `54.6 * d / wavelength` dB, where `d` is head-to-tape spacing. At fixed tape speed the loss increases with frequency. The app approximates the resulting dips with a 12 ms attack, 55 ms release, and up to 8 ms of channel skew. The event envelope `e` mixes the original with a 1.5 kHz low-pass version and applies gain `1 - e * (1 - 10^(-6/20))`. That gain reaches -6 dB at full envelope depth. The actual depth depends on wear, and the top end can dip further through the filter blend. [Wallace, The Reproduction of Magnetically Recorded Signals](https://onlinelibrary.wiley.com/doi/abs/10.1002/j.1538-7305.1951.tb03699.x)
 
 For cassette the signal order is input high-pass, head bump, saturation between the paired shelves, dropouts, program low-pass, wow/flutter/azimuth, then hiss. Dropouts are bypassed at zero wear. For positive wear the event rate is `0.15 + 1.85 * wear^1.3` per second, about 0.31 for Type I and 1.21 for Lo-Fi. The presets combine selected tape characteristics and playback wear. Repeated analog copying would require recording and replaying through successive generations.
+
+## Level match with clean sound
+
+Each analog preset ends its processed branch with one fixed gain, `makeup_db` in [analog_presets.py](analog_presets.py), between -0.48 dB (Cassette Walkman) and +0.45 dB (Vinyl: Worn & Warped LP), except +6.9 dB for Lo-Fi: Focus, whose hit softening turns the programme down. The gains were set so that, at default controls, each preset averages, within about 0.35 dB, the K-weighted integrated loudness (ITU-R BS.1770 with gating) of the unprocessed signal over synthetic music-like material at -23, -18 and -12 LUFS. The gain is applied before the effect mix, so 0% remains the dry signal at its own level, and Output trim still works on top. It does not follow the programme. One constant cannot cancel what a preset's filters do to a particular spectrum: single items can differ by more than 1 dB, mainly with the darker and bass-cutting presets. Dry and processed signals also differ in phase, so intermediate mix settings can be quieter than either end, most of all on bass-heavy material.
+
+## Hit softening in Lo-Fi: Focus
+
+Lo-Fi: Focus uses the vinyl chain with a third-order 2 kHz low-pass, followed by a stereo-linked gain stage. It compares the short-term level with a 2.5 s average of the same programme and removes 85% of whatever rises above a point 6 dB below that average, by at most 14 dB, with a 60 ms release. Because the reference is the programme itself, the effect does not depend on the source volume. A sudden loud section starts quieter and settles over a few seconds.
+
+## Noise in silence
+
+Vinyl, tape and reel presets keep their hiss, surface noise and crackle running while the source is silent, for as long as playback lasts. "Mute noise and crackle in silence" is their optional alternative and the factory setting of Lo-Fi: Focus only. When it is on, the gate watches the captured input and treats peaks above -100 dBFS as sound, so quiet passages and fade-outs keep their noise bed. After 0.5 s without sound it fades the hiss, surface noise and crackle out over 60 ms. Rests shorter than that leave the noise in place. When sound returns, the noise fades back in within one processing block. The music itself is not gated. The offline WAV processor does not use this setting.
 
 ## Interpreting the settings
 

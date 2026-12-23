@@ -694,7 +694,9 @@ def test_loopback_gap_silence_follows_the_audio_clock(monkeypatch):
     monkeypatch.setitem(mod.OUTPUTS, "wav", Output)
     monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: elapsed, monotonic=lambda: elapsed))
     mod._encode_loop(SimpleNamespace(get=get_block), mod.Broadcaster(), stop, fmt={"rate": rate})
-    assert abs(samples - round((elapsed - start) * rate)) < 2 * mod.BLOCK_FRAMES
+    # Output trails the clock by the fixed late-block allowance, without drifting.
+    lag = round((elapsed - start) * rate) - samples
+    assert 0 <= lag < round(rate * mod.SILENCE_GRACE_S) + 2 * mod.BLOCK_FRAMES
 
 
 def test_calibration_rejects_uncertain_or_out_of_range_delay():

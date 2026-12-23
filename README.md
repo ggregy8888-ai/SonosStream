@@ -1,4 +1,4 @@
-# Sonos Stream Fixed 1.6.0
+# Sonos Stream Fixed 1.6.1
 
 Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audio**, choose your room and press **Play**. Start with **16-bit WAV** for video. You can also stream **24-bit FLAC** or **320 kbps MP3**, or select a microphone or line input.
 
@@ -6,7 +6,7 @@ Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audi
 
 **Watching YouTube?** Sonos buffers audio, so the picture can arrive first. The optional Chrome extension holds back the picture to match your room. It leaves Windows audio alone. This is useful for watching video, but the speaker delay still matters for games and live monitoring.
 
-**Version 1.6.0 runs separately.** Use **Start.bat** for portable playback with existing Python packages. No setup is performed. Settings, logs, shortcuts, installed files and the Chrome connection are independent from 1.5.2. Use only one controller per room and only one video extension per tab. Disable the older extension before loading this one.
+**Version 1.6.1 updates 1.6.0 in place and runs separately from older builds.** Use **Start.bat** for portable playback with existing Python packages. No setup is performed. Settings, logs, shortcuts, installed files and the Chrome connection are independent from 1.5.2. Use only one controller per room and only one video extension per tab. Disable the older extension before loading this one.
 
 **For transparent PCM** select **Pure Digital** in **Sound Studio** and WAV or FLAC. Clean Protected remains the default. See [audio details and limits](README-FIXED.md).
 
@@ -19,7 +19,9 @@ Play Windows audio on a Sonos room or stereo pair over Wi-Fi. Pick **System audi
 | [1.4](https://github.com/ggregy8888-ai/SonosStream/commit/fa2a282) | Added microphone calibration from Chrome, refined preset descriptions and improved drift control, video buffering and playback handoff when another source takes over. |
 | [1.5](https://github.com/ggregy8888-ai/SonosStream/commit/b431f3a) | Separate measurements and manual adjustments for each room and format. Measure, cancel or undo in the desktop app. The Chrome popup is read-only. Added compact controls, diagnostics and a Windows installer with rollback. |
 
-**1.6.0** adds Sound Studio with eight live controls, seven new analog profiles, saved sounds and stereo meters. The header shows battery and Trueplay information when available. The window uses one column on smaller screens.
+**1.6.1** fixes audio lost during brief PC stalls: capture has a 200 ms safety buffer, late blocks are no longer replaced with silence, and silence invented by the capture library is rejected. It adds **Lo-Fi: Focus**, a muffled profile for background listening, and matches the average loudness of every analog profile to clean sound. Vinyl, tape and reel noise continues during pauses. Settings and calibration from 1.6.0 are kept.
+
+**1.6.0** added Sound Studio with eight live controls, seven new analog profiles, saved sounds and stereo meters. The header shows battery and Trueplay information when available. The window uses one column on smaller screens.
 
 **1.5.2** added Pure Digital, smooth clock correction and gap joins in processed modes, one MP3 encoder per connection, checks before restarting Sonos, bounded reconnection, exact frame scheduling and 5/10 ms adjustments.
 
@@ -30,7 +32,7 @@ Version numbers follow the bundled extension. The first public commit includes e
 ## Installation
 
 1. Extract the ZIP, close Sonos Stream Fixed and run **`install.bat`**. It uses Python 3.10+ or tries to install Python 3.12 via winget. If prompted, run setup again after Python finishes installing.
-2. Press **1** to launch **Sonos Stream Fixed 1.6.0** or **2** to locate the desktop shortcut. You can also launch it from the Start menu. The PC and speaker need to be on the same local network. If Windows Firewall prompts, allow Python on your trusted private network.
+2. Press **1** to launch **Sonos Stream Fixed 1.6.1** or **2** to locate the desktop shortcut. You can also launch it from the Start menu. The PC and speaker need to be on the same local network. If Windows Firewall prompts, allow Python on your trusted private network.
 3. Choose the **System audio** device your applications use, a Sonos room and **WAV**. Press **Play**. For audio alone, setup is complete.
 
 **Updating from a portable copy?** Run `install.bat` once to move to a managed installation under `%LOCALAPPDATA%\Programs\SonosStreamFixed160`. The shortcut now points there. If you use Chrome, switch the extension to the installed folder below before moving or deleting the download. Keeping the portable setup is also possible. Its shortcut depends on the original folder.
@@ -47,7 +49,7 @@ Version numbers follow the bundled extension. The first public commit includes e
    %LOCALAPPDATA%\Programs\SonosStreamFixed160\chrome-extension
    ```
 
-   For manual installs, choose `chrome-extension` inside your project folder. On later updates, click **Reload** on the extension card, check for **1.6.0** and refresh open video tabs.
+   For manual installs, choose `chrome-extension` inside your project folder. On later updates, click **Reload** on the extension card, check for **1.6.1** and refresh open video tabs.
 2. Start **System audio** playback to Sonos. Pause other audio, place the Windows default microphone near the speaker and select **Measure delay** in the Windows app. Expect three short tones over about 20 seconds. The desktop app uses the microphone for this measurement and keeps the recording in memory. Use **Cancel** in the desktop app to stop the measurement.
 3. A successful measurement turns on sync for the selected room and format. A weak, inconsistent or out-of-range result leaves the previous delay in place. If lips move before you hear the words, increase the delay. If the voice comes first, decrease it.
 4. For example, **1,240 ms measured + 50 ms adjustment = 1,290 ms applied**. **Undo measurement** restores the previous setting until the next edit. Open **Advanced & diagnostics** for the slider, fine adjustments of 5 or 10 ms, automatic recovery and a report you can copy. Remeasure after changing sound mode if needed. Profiles are shared across modes for each room and format.
@@ -64,7 +66,7 @@ The popup shows the desktop connection, room, format, video sync and extension v
 
 ## Analog presets
 
-Use **Clean Protected** for peak protection or **Pure Digital** for an unprocessed signal. Choose one of 13 analog profiles in **Sound Studio**. The app generates the effects without recorded noise loops.
+Use **Clean Protected** for peak protection or **Pure Digital** for an unprocessed signal. Choose one of 14 analog profiles in **Sound Studio**. The app generates the effects without recorded noise loops.
 
 | Vinyl | Cassette |
 | --- | --- |
@@ -75,6 +77,8 @@ Use **Clean Protected** for peak protection or **Pure Digital** for an unprocess
 | Warm | Studio |
 | Vintage | Walkman |
 
+**Lo-Fi: Focus (muffled)** is background sound for work. It removes most of the treble, holds drum hits close to the music's average level and adds a quiet crackle, so even drum and bass stays in the background. Lower **Effect mix** for a clearer sound, or lower **Warmth** for less bass. Speech is muffled too.
+
 **Reel-to-Reel** adds smooth tape compression, a broad bass lift and slow pitch drift. For a subtle starting point, choose **Vinyl: Warm**, set **Effect mix** to 50% and reduce **Surface noise** and **Crackle** to taste.
 
 Vinyl processing narrows the stereo image at low frequencies while keeping more of the centered bass. Tape presets use a low-frequency boost, hiss and speed variation. These are listening profiles. Tape type alone does not determine wear. See [the model and measured responses](ANALOG_MODEL.md) for filter settings and physical limitations.
@@ -82,7 +86,7 @@ Vinyl processing narrows the stereo image at low frequencies while keeping more 
 ### Adjust and save a sound
 
 - **Effect mix** blends the preset into a delay-aligned dry signal. **Warmth** adjusts the low end by up to 6 dB in either direction. **Saturation** adjusts coloration. **Match saturation level** compensates for gain changes in the saturation stage.
-- Adjust **Surface noise** separately from **Crackle** on vinyl. Tape profiles have **Tape hiss** and, where modeled, **Dropouts**. **Wow / flutter** changes the pitch movement. Enable **Mute noise and crackle in silence** to fade the simulated noise during pauses.
+- Adjust **Surface noise** separately from **Crackle** on vinyl. Tape profiles have **Tape hiss** and, where modeled, **Dropouts**. **Wow / flutter** changes the pitch movement. Vinyl, tape and reel noise continues during pauses, as on real media. Enable **Mute noise and crackle in silence** to fade it out instead. **Lo-Fi: Focus** has this on by default.
 - **Stereo width** runs from mono through normal (100%) to wide (150%). **Output trim** adjusts the outgoing signal from -12 to +3 dB. Width, trim and peak protection still apply at zero effect mix. **Protect peaks** is on by default.
 - **Compare dry** temporarily switches to Clean Protected. **Return to mix** brings back your settings. Allow for the Sonos playback delay. Double-click a slider for its factory value. **Reset** reloads the selected profile.
 - Use **Save as** before moving to another preset to keep your edits. Saved sounds appear at the end of the selector. **Delete** removes only the selected user preset.

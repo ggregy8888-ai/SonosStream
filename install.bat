@@ -2,10 +2,10 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
-title Sonos Stream Fixed 1.6.0 - Setup
+title Sonos Stream Fixed 1.6.1 - Setup
 
 echo Source folder: %~dp0
-echo This installer installs Sonos Stream Fixed 1.6.0 separately.
+echo This installer installs Sonos Stream Fixed 1.6.1 separately.
 echo.
 set "SONOS_STREAM_PYTHON="
 set "SONOS_STREAM_PYTHON_CHECK=import sys, operator; print(sys.executable) if operator.ge(sys.version_info, (3, 10)) else sys.exit(1)"
@@ -27,7 +27,7 @@ if not defined SONOS_STREAM_PYTHON (
     exit /b 0
 )
 
-echo Checking Sonos Stream Fixed 1.6.0 for this Windows user...
+echo Checking Sonos Stream Fixed 1.6.1 for this Windows user...
 "%SONOS_STREAM_PYTHON%" "%~dp0setup_windows.py" --interactive %*
 set "SETUP_RESULT=%errorlevel%"
 if not "%SETUP_RESULT%"=="0" pause
