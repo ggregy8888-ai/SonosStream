@@ -1,4 +1,4 @@
-"""Focused regressions for the Sonos Stream Fixed 1.6.1 copy."""
+"""Focused regressions for the Sonos Stream Fixed 1.6.2 copy."""
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import hashlib
@@ -31,16 +31,16 @@ def desktop():
 def test_fixed_identity_version_and_managed_paths():
     app = desktop()
     manifest = json.loads((ROOT / "chrome-extension/manifest.json").read_text(encoding="utf-8"))
-    assert app.APP_NAME == "Sonos Stream Fixed 1.6.1"
-    assert app.APP_VERSION == "1.6.1"
+    assert app.APP_NAME == "Sonos Stream Fixed 1.6.2"
+    assert app.APP_VERSION == "1.6.2"
     assert Path(app.SETTINGS_DIR).name == "SonosStreamFixed160"
     assert Path(app.LOG_FILE).parent == Path(app.SETTINGS_DIR)
-    assert manifest["name"] == "Sonos Stream Fixed 1.6.1 — Video Sync"
-    assert manifest["version"] == "1.6.1"
+    assert manifest["name"] == "Sonos Stream Fixed 1.6.2 — Video Sync"
+    assert manifest["version"] == "1.6.2"
     assert "README-FIXED.md" in setup_windows.FILES
     setup_source = (ROOT / "setup_windows.py").read_text(encoding="utf-8")
     assert '"Programs" / "SonosStreamFixed160"' in setup_source
-    assert '"Sonos Stream Fixed 1.6.1.lnk"' in setup_source
+    assert '"Sonos Stream Fixed 1.6.2.lnk"' in setup_source
 
 
 def test_source_id_precedes_labels_and_survives_settings_roundtrip(tmp_path):
@@ -274,7 +274,7 @@ def test_stop_start_does_not_deadlock_and_old_request_cannot_touch_new_session(m
 
 def _shortcut_pair(tmp_path):
     root = tmp_path
-    path = tmp_path / "Sonos Stream Fixed 1.6.1.lnk"
+    path = tmp_path / "Sonos Stream Fixed 1.6.2.lnk"
     stamp = tmp_path / "shortcut.sha256"
     path.write_bytes(b"old-link")
     stamp.write_text(hashlib.sha256(b"old-link").hexdigest(), encoding="utf-8")

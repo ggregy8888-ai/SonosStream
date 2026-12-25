@@ -1,5 +1,5 @@
 """
-Sonos Stream Fixed 1.6.1 — streams Windows laptop audio to Sonos speakers over Wi-Fi.
+Sonos Stream Fixed 1.6.2 — streams Windows laptop audio to Sonos speakers over Wi-Fi.
 
 How it works:
   1. Captures audio from the chosen source (system loopback or microphone/input).
@@ -7,7 +7,7 @@ How it works:
   3. Encodes the stream as 16-bit WAV (default, lowest latency), 24-bit FLAC, or MP3 320 kbps.
   4. Serves the stream over the local network and instructs the Sonos speaker to play it.
 
-Launch: double-click the "Sonos Stream Fixed 1.6.1" Desktop shortcut (created by install.bat).
+Launch: double-click the "Sonos Stream Fixed 1.6.2" Desktop shortcut (created by install.bat).
 """
 
 import argparse
@@ -38,8 +38,8 @@ from stream_clock import ClockCorrection, bridge_gap
 from analog_presets import PRESET_CHOICES, PRESET_CONFIGS, AnalogPresetStreamProcessor
 from latency_calibration import LatencyCalibration, VIDEO_API_PORTS
 
-APP_NAME = "Sonos Stream Fixed 1.6.1"
-APP_VERSION = "1.6.1"
+APP_NAME = "Sonos Stream Fixed 1.6.2"
+APP_VERSION = "1.6.2"
 SAMPLE_RATE = 44100
 CHANNELS = 2
 BLOCK_FRAMES = 1024            # ~21-23 ms per capture block
@@ -195,6 +195,9 @@ def log_event(text):
 
 # ---------------------------------------------------------------- stream broadcaster
 
+STALL_STOP_WINDOW_S = 20.0  # Sonos was seen giving up 12.7 s after a delivery stall.
+
+
 class Broadcaster:
     """Distributes audio chunks to all connected listeners with lag trimming and generations."""
 
@@ -213,6 +216,8 @@ class Broadcaster:
         self.mp3_rate = None
         self.reconnect_attempts = 0
         self.transport_state = None
+        self.last_stall_at = None
+        self.fault_stop = False
         self.gen = 0
         self._drop_lock = threading.Lock()
         self.stats = {}
@@ -245,8 +250,22 @@ class Broadcaster:
             self.dropped_s += seconds
             self.dropped_since_sync_s += seconds
 
+    def note_transport(self, previous, state, now):
+        """Tell a stop caused by a delivery stall apart from one the listener asked for."""
+        if state == "STOPPED":
+            stall = self.last_stall_at
+            if previous in ("PLAYING", "TRANSITIONING") and stall is not None:
+                if now - stall <= STALL_STOP_WINDOW_S:
+                    self.fault_stop = True
+                    LOG.write(f"STOPPED {now - stall:.1f} s after a delivery stall; restarting")
+                self.last_stall_at = None
+        elif state == "PAUSED_PLAYBACK" or (state == "PLAYING" and self.receiving()):
+            self.fault_stop = False
+
     def reset(self, need_preamble=False, fmt=DEFAULT_FORMAT):
         self.error = None
+        self.last_stall_at = None
+        self.fault_stop = False
         self.flush_and_bump_gen(need_preamble, fmt=fmt)
         with self._drop_lock:
             self.dropped_s = 0.0
@@ -410,6 +429,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 self.wfile.write(preamble)
             previous = None
             trimmed = False
+            write_started = None
             while not server.stopping.is_set() and b.gen == my_gen:
                 try:
                     ts, data = q.get(timeout=0.25)
@@ -428,6 +448,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                     cut = ts - ts_first if data is not None else time.monotonic() - ts_first
                     b.note_dropped(cut)
                     b.stats["dropped_items"] += 1
+                    b.last_stall_at = time.monotonic()
                     LOG.write(f"TRIM lag {cut:.2f} s (client {self.client_address[1]})")
                     if data is None:
                         continue
@@ -443,11 +464,15 @@ class StreamHandler(BaseHTTPRequestHandler):
                         continue
                 if server.stopping.is_set() or b.gen != my_gen:
                     break
+                write_started = time.monotonic()
                 self.wfile.write(data)
+                write_started = None
                 b.last_delivery = (my_gen, time.monotonic())
                 b.stats["sent_bytes"] += len(data)
         except (ConnectionError, OSError) as e:
             code = getattr(e, "winerror", None) or e.errno
+            if b.gen == my_gen and write_started and time.monotonic() - write_started > MAX_BACKLOG_S:
+                b.last_stall_at = time.monotonic()
             LOG.write(
                 f"client {self.client_address[1]} disconnected: {type(e).__name__} "
                 f"code={code}, queue={q.qsize()}, stop={server.stopping.is_set()}, "
@@ -1175,13 +1200,14 @@ class ReconnectPolicy:
     """Bound retries for one outage, even with repeated short-lived clients."""
 
     delays = (6, 12, 24)
+    fault_delay = 2  # Sonos already gave up, so there is nothing to wait for.
 
     def __init__(self):
         self.started = None
         self.healthy = None
         self.attempts = 0
 
-    def due(self, now, receiving, eligible):
+    def due(self, now, receiving, eligible, fault=False):
         if receiving:
             self.started = None
             if self.healthy is None:
@@ -1195,7 +1221,10 @@ class ReconnectPolicy:
             return False
         if self.started is None:
             self.started = now
-        if self.attempts == len(self.delays) or now - self.started < self.delays[self.attempts]:
+        if self.attempts == len(self.delays):
+            return False
+        delay = self.fault_delay if fault and self.attempts == 0 else self.delays[self.attempts]
+        if now - self.started < delay:
             return False
         self.attempts += 1
         self.started = now
@@ -1370,7 +1399,9 @@ class AudioStreamer:
         if reason in ("reconnect", "auto-pause"):
             try:
                 state = coordinator.get_current_transport_info()["current_transport_state"]
-                return state == "PLAYING"
+                return state == "PLAYING" or (
+                    reason == "reconnect" and state in ("STOPPED", "TRANSITIONING")
+                    and self.broadcaster.fault_stop)
             except Exception:
                 return False
         return True
@@ -1519,6 +1550,7 @@ class AudioStreamer:
         prev = dict(broadcaster.stats)
         coord = None
         last_sonos_state = None
+        last_transport = None
         check_uri_at = 0.0
         retries = ReconnectPolicy()
         while not stop.wait(1.0):
@@ -1548,10 +1580,15 @@ class AudioStreamer:
             now = time.monotonic()
             since_sync = now - self._last_sync_at
             broadcaster.transport_state = sonos_state
-            eligible = (self.auto_resync and self.speaker_ip and sonos_state == "PLAYING"
+            if sonos_state:
+                broadcaster.note_transport(last_transport, sonos_state, now)
+                last_transport = sonos_state
+            eligible = (self.auto_resync and self.speaker_ip
+                        and (sonos_state == "PLAYING" or (sonos_state == "STOPPED" and broadcaster.fault_stop))
                         and not broadcaster.source_changed and not broadcaster.error
                         and not self.error and (not self.calibration or not self.calibration.busy))
-            retry = retries.due(now, broadcaster.receiving(), eligible and since_sync >= 2)
+            retry = retries.due(now, broadcaster.receiving(), eligible and since_sync >= 2,
+                                fault=broadcaster.fault_stop)
             broadcaster.reconnect_attempts = retries.attempts
             if retry:
                 LOG.write(f"RECONNECT attempt {retries.attempts}")
@@ -2686,7 +2723,9 @@ def main(argv=None):
             state["warned"] = True
             if streamer.broadcaster.source_changed:
                 set_status("Sonos changed source. Select Stop to end this session.", "warn")
-            elif streamer.broadcaster.transport_state in ("PAUSED_PLAYBACK", "STOPPED"):
+            elif streamer.broadcaster.transport_state in ("PAUSED_PLAYBACK", "STOPPED") and not (
+                    streamer.broadcaster.fault_stop and streamer.auto_resync
+                    and streamer.broadcaster.reconnect_attempts < len(ReconnectPolicy.delays)):
                 set_status("Sonos paused or stopped. Resume on Sonos or select Reset buffer.", "warn")
             elif not streamer.auto_resync:
                 set_status("Waiting for Sonos. Select Reset buffer to reconnect.", "warn")

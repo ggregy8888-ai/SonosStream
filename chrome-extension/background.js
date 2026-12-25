@@ -1,4 +1,4 @@
-// Polls the local Sonos Stream Fixed 1.6.1 desktop app for video-delay state and latency settings.
+// Polls the local Sonos Stream Fixed 1.6.2 desktop app for video-delay state and latency settings.
 const PORTS = [8785, 8786, 8787, 8788];
 let goodPort = null;
 

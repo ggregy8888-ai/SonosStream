@@ -1,4 +1,4 @@
-"""Audio and lifecycle checks for the isolated 1.6.1 build."""
+"""Audio and lifecycle checks for the isolated 1.6.2 build."""
 import http.client
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -6,9 +6,12 @@ from io import BytesIO
 from pathlib import Path
 import queue
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
 import warnings
 from types import SimpleNamespace
 
@@ -390,7 +393,7 @@ def test_install_keeps_changed_shortcut_and_other_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
     for code in (16, 2):
         (tmp_path / str(code)).mkdir()
-    link = tmp_path / "2" / "Sonos Stream Fixed 1.6.1.lnk"
+    link = tmp_path / "2" / "Sonos Stream Fixed 1.6.2.lnk"
     link.write_bytes(b"edited")
     (tmp_path / "start-menu.sha256").write_text("0" * 64)
     monkeypatch.setattr(setup_windows, "run_checked", lambda *a: pytest.fail("unexpected shortcut write"))
@@ -525,3 +528,89 @@ def test_invented_silence_yields_to_waiting_audio(app, waiting):
     # Genuine idle time must still produce silence to keep the stream alive.
     assert (len(chunk), float(chunk.max())) == ((960, pytest.approx(0.3)) if waiting else (4800, 0.0))
     app.reject_false_idle(SimpleNamespace())
+
+
+@pytest.mark.parametrize("previous, state, stall_age, expected", [
+    ("PLAYING", "STOPPED", 12.7, True),
+    ("TRANSITIONING", "STOPPED", 12.7, True),
+    ("PLAYING", "STOPPED", None, False),
+    ("PLAYING", "STOPPED", 60, False),
+    ("PAUSED_PLAYBACK", "STOPPED", 5, False),
+    ("PLAYING", "PAUSED_PLAYBACK", 5, False),
+])
+def test_only_a_stop_after_a_stall_counts_as_a_fault(app, previous, state, stall_age, expected):
+    bus = app.Broadcaster()
+    bus.last_stall_at = None if stall_age is None else 100 - stall_age
+    bus.note_transport(previous, state, 100)
+    assert bus.fault_stop is expected
+
+
+def test_one_stall_excuses_only_one_stop(app):
+    bus = app.Broadcaster()
+    bus.last_stall_at = 90
+    bus.note_transport("PLAYING", "STOPPED", 100)
+    bus.note_transport("STOPPED", "PLAYING", 101)
+    assert bus.fault_stop  # Not delivering yet, so later attempts stay allowed.
+    bus.receiving = lambda: True
+    bus.note_transport("PLAYING", "PLAYING", 102)
+    bus.note_transport("PLAYING", "STOPPED", 103)
+    assert not bus.fault_stop
+
+
+def test_fault_retries_start_sooner_and_stay_bounded(app):
+    policy = app.ReconnectPolicy()
+    assert [t for t in range(200) if policy.due(t, False, True, fault=True)] == [2, 14, 38]
+
+
+@pytest.mark.parametrize("stalled, auto, restarts", [(True, True, 1), (False, True, 0), (True, False, 0)])
+def test_stopped_speaker_restarts_only_after_a_stall(app, monkeypatch, stalled, auto, restarts):
+    streamer, coord, commands = mock_stream(app, monkeypatch)
+    play = coord.play_uri
+
+    def restart(uri, **kwargs):
+        play(uri, **kwargs)
+        coord.state = "PLAYING"
+
+    coord.play_uri = restart
+    streamer.auto_resync = auto
+    bus = streamer.broadcaster
+    try:
+        time.sleep(2.5)  # Let the monitor see PLAYING first.
+        if stalled:
+            bus.last_stall_at = time.monotonic()
+        coord.state = "STOPPED"
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and len(commands) < 1 + restarts:
+            time.sleep(0.05)
+        if not restarts:
+            assert len(commands) == 1
+        else:
+            assert len(commands) == 2
+            assert coord.state == "PLAYING"
+    finally:
+        streamer.stop()
+
+
+def test_blocked_send_that_ends_in_a_disconnect_is_a_stall(app, monkeypatch):
+    monkeypatch.setattr(app, "MAX_BACKLOG_S", 0.2)
+    streamer, coord, _ = mock_stream(app, monkeypatch)
+    bus = streamer.broadcaster
+    try:
+        sock = socket.create_connection(("127.0.0.1", streamer.port))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sock.sendall(b"GET /stream.wav HTTP/1.1\r\nHost: x\r\n\r\n")
+        deadline = time.monotonic() + 5
+        while not bus.count() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        for _ in range(100):  # Never read: the server's send blocks.
+            bus.push(b"\0" * 400_000)
+        time.sleep(0.6)
+        assert bus.last_stall_at is None
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
+        sock.close()
+        deadline = time.monotonic() + 5
+        while bus.last_stall_at is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert bus.last_stall_at is not None
+    finally:
+        streamer.stop()

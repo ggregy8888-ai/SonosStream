@@ -162,7 +162,7 @@ def test_shortcuts_and_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
     monkeypatch.setattr(setup_windows, "update_link", lambda root, name, path, stamp: calls.append(path))
     setup_windows.shortcut(tmp_path, "release")
-    assert calls == [tmp_path / str(code) / "Sonos Stream Fixed 1.6.1.lnk" for code in (16, 2)]
+    assert calls == [tmp_path / str(code) / "Sonos Stream Fixed 1.6.2.lnk" for code in (16, 2)]
     answers = iter(["2", "1"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     monkeypatch.setattr(setup_windows.subprocess, "Popen", lambda cmd, **kwargs: calls.append(cmd))
@@ -213,3 +213,16 @@ def test_update_renames_only_its_own_160_shortcut(tmp_path):
     with pytest.raises(RuntimeError, match="mismatch"):
         setup_windows.adopt_old_link(old, new, stamp)
     assert old.read_bytes() == b"changed by the user" and not new.exists()
+
+
+@pytest.mark.parametrize("version", ["1.6.0", "1.6.1"])
+def test_setup_adopts_shortcuts_from_older_16x(tmp_path, monkeypatch, version):
+    monkeypatch.setattr(setup_windows, "shell_folder", lambda code: tmp_path / str(code))
+    monkeypatch.setattr(setup_windows, "update_link", lambda *args: None)
+    for code, stamp in ((16, "shortcut.sha256"), (2, "start-menu.sha256")):
+        (tmp_path / str(code)).mkdir()
+        (tmp_path / str(code) / f"Sonos Stream Fixed {version}.lnk").write_bytes(b"ours")
+        (tmp_path / stamp).write_text(setup_windows.hashlib.sha256(b"ours").hexdigest(), encoding="utf-8")
+    setup_windows.shortcut(tmp_path, "release")
+    for code in (16, 2):
+        assert [p.name for p in (tmp_path / str(code)).iterdir()] == ["Sonos Stream Fixed 1.6.2.lnk"]

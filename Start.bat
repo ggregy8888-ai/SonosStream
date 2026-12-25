@@ -1,8 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Sonos Stream Fixed 1.6.1
-echo Launching Sonos Stream Fixed 1.6.1 from %~dp0
+title Sonos Stream Fixed 1.6.2
+echo Launching Sonos Stream Fixed 1.6.2 from %~dp0
 python -B -c "import sys,tkinter,numpy,scipy,soundcard,soundfile,soco,lameenc;sys.exit(sys.version_info < (3,10))" >nul 2>&1
 if not errorlevel 1 (
     python -B sonos_stream.pyw

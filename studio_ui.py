@@ -72,7 +72,7 @@ class DeviceHeader(ttk.Frame):
         for i, size in enumerate((5, 11, 16, 8, 12, 4)):
             icon.create_line(4+i*5, 17-size, 4+i*5, 17+size, width=3, capstyle="round", fill=MINT)
         ttk.Label(self, text="Sonos Stream", style="Title.TLabel").grid(row=0, column=1, sticky="w")
-        ttk.Label(self, text="STUDIO    /    1.6.1", style="Base.TLabel",
+        ttk.Label(self, text="STUDIO    /    1.6.2", style="Base.TLabel",
                   font=("Consolas", 9, "bold"), foreground=MINT).grid(row=1, column=1, sticky="w")
         box = ttk.Frame(self, style="Base.TFrame")
         box.grid(row=2 if compact else 0, column=0 if compact else 2, rowspan=2,
